@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SkyTap</string>
+    <string name="accessibility_service_label">SkyTap Screen &amp; Touch Agent</string>
+    <string name="accessibility_service_description">Lets SkyTap read visible UI labels (never password fields) and tap, swipe, scroll, or type on your behalf when you ask. Press Volume Up + Down together or tap Stop anytime to halt immediately.</string>
+    <string name="overlay_stop_pill">■ STOP</string>
+    <string name="confirm_security_title">Security Confirmation Required</string>
+    <string name="confirm_action_title">Confirm Action</string>
+    <string name="confirm_cancel">Cancel</string>
+    <string name="confirm_now">Confirm Now</string>
+    <string name="confirm_auto_cancel_countdown">Auto-cancels in %1$ds (no answer = cancel)</string>
+</resources>
+

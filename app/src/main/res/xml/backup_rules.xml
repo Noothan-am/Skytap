@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <exclude domain="sharedpref" path="skytap_vault.xml" />
+    <exclude domain="sharedpref" path="skytap_config.xml" />
+    <exclude domain="file" path="runs/" />
+</full-backup-content>
