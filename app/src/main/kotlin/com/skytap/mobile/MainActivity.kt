@@ -54,8 +54,8 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
-            SkyTapTheme {
-                val uiState by controller.uiState.collectAsState()
+            val uiState by controller.uiState.collectAsState()
+            SkyTapTheme(themeMode = uiState.config.themeMode) {
 
                 if (!uiState.config.onboardingComplete) {
                     OnboardingScreen(

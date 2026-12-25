@@ -299,5 +299,234 @@ class AppLayerUnitTest {
         File(dir, "skytap-runs.jsonl").mkdirs()
         assertTrue(store.recent().isEmpty())
     }
+
+    @Test
+    fun buildRedactedDiagnosticReport_includesSafeMetadataAndLeaksZeroSecretsOrNotes() {
+        val secretNote = "Always use secret-account-9911 and sk-live-secretkey1234567890"
+        val privatePkg = "com.secret.banking.vault"
+        val customUrl = "https://my-private-lan.local:8443/v1"
+        val cfg = com.skytap.core.model.SkyTapConfig(
+            providerVendor = ProviderVendor.GEMINI,
+            model = "gemini-2.5-flash",
+            mode = AgentMode.ASSIST,
+            confirmationsEnabled = true,
+            confirmTimeoutSec = 10,
+            touchModeAllowed = false,
+            hidePasswordManagers = true,
+            privateAppPackage = privatePkg,
+            customBaseUrl = customUrl,
+            appNotes = mapOf("com.example.mail" to listOf(secretNote)),
+            animationSpeed = "fast",
+            actionPace = "careful",
+            orbSize = "compact",
+            showGuideDrawings = false,
+            themeMode = "dark",
+            speakReplies = true,
+            ttsSpeechRate = 1.25f,
+            autoListenOnAsk = true
+        )
+        val readiness = ReadinessStatus(
+            accessibilityEnabled = true,
+            overlayPermissionGranted = true,
+            microphoneGranted = false,
+            screenCaptureActive = true,
+            overlayActive = true,
+            providerKeyReady = true
+        )
+
+        val report = SkyTapController.formatRedactedDiagnosticReport(
+            apiLevel = 35,
+            androidRelease = "15",
+            appVersionName = "0.1.0",
+            appVersionCode = 1,
+            config = cfg,
+            readiness = readiness,
+            savedKeyVendorCount = 2
+        )
+
+        // Expected safe telemetry present
+        assertTrue(report.contains("API 35"))
+        assertTrue(report.contains("0.1.0 (1)"))
+        assertTrue(report.contains("mode: ASSIST"))
+        assertTrue(report.contains("provider_vendor: gemini"))
+        assertTrue(report.contains("provider_model: gemini-2.5-flash"))
+        assertTrue(report.contains("readiness.accessibility: true"))
+        assertTrue(report.contains("readiness.microphone: false"))
+        assertTrue(report.contains("readiness.screen_capture: true"))
+        assertTrue(report.contains("animation_speed: fast"))
+        assertTrue(report.contains("action_pace: careful"))
+        assertTrue(report.contains("private_mode_active: true"))
+        assertTrue(report.contains("app_notes_packages_count: 1"))
+        assertTrue(report.contains("saved_key_vendors_count: 2"))
+
+        // Zero secrets, zero app notes, zero package names or custom URLs
+        assertFalse(report.contains(secretNote))
+        assertFalse(report.contains("sk-live-secretkey1234567890"))
+        assertFalse(report.contains("secret-account-9911"))
+        assertFalse(report.contains(privatePkg))
+        assertFalse(report.contains("com.example.mail"))
+        assertFalse(report.contains(customUrl))
+    }
+
+    @Test
+    fun skyTapConfig_jsonRoundTripPreservesAllParityFieldsAndSafeDefaults() {
+        val original = com.skytap.core.model.SkyTapConfig(
+            providerVendor = ProviderVendor.OPENROUTER,
+            model = "google/gemini-2.5-flash",
+            mode = AgentMode.ASSIST,
+            confirmationsEnabled = true,
+            touchModeAllowed = true,
+            hidePasswordManagers = true,
+            speakReplies = true,
+            sttLanguage = "en-IN",
+            maxTurns = 10,
+            privateAppPackage = "com.example.chat",
+            ollamaBaseUrl = "http://192.168.1.10:11434/v1",
+            customBaseUrl = "http://192.168.1.10:8000/v1",
+            onboardingComplete = true,
+            privacyConsentAccepted = true,
+            appNotes = mapOf("com.example.chat" to listOf("Prefer search icon")),
+            confirmTimeoutSec = 15,
+            maxRunSeconds = 180,
+            ttsSpeechRate = 1.3f,
+            ttsVoiceName = "en-us-x-sfg-local",
+            autoListenOnAsk = true,
+            animationSpeed = "fast",
+            actionPace = "careful",
+            orbSize = "large",
+            showGuideDrawings = false,
+            themeMode = "light",
+            orbEdge = "right",
+            orbYFraction = 0.62f
+        )
+
+        val raw = original.toJson()
+        val decoded = com.skytap.core.model.SkyTapConfig.fromJson(raw)
+        assertEquals(original, decoded)
+
+        // Legacy/partial JSON must decode safely with DRY_RUN safe defaults
+        val legacy = com.skytap.core.model.SkyTapConfig.fromJson("""{"providerVendor":"DEMO"}""")
+        assertEquals(AgentMode.DRY_RUN, legacy.mode)
+        assertEquals(10, legacy.confirmTimeoutSec)
+        assertEquals(120, legacy.maxRunSeconds)
+        assertEquals("normal", legacy.animationSpeed)
+        assertEquals("normal", legacy.actionPace)
+        assertEquals("system", legacy.themeMode)
+        assertTrue(legacy.showGuideDrawings)
+        assertFalse(legacy.touchModeAllowed)
+        assertTrue(legacy.hidePasswordManagers)
+    }
+
+    @Test
+    fun accessibilityStaleTargetAndDialogSorting_behaveSafely() {
+        assertEquals(
+            "stale_target: element #7 no longer on screen",
+            SkyTapAccessibilityService.staleTargetMessage(7)
+        )
+        assertFalse(SkyTapAccessibilityService.shouldFallbackToGestureOnMissingNode(AgentMode.ASSIST))
+        assertFalse(SkyTapAccessibilityService.shouldFallbackToGestureOnMissingNode(AgentMode.DRY_RUN))
+        assertFalse(SkyTapAccessibilityService.shouldFallbackToGestureOnMissingNode(AgentMode.GUIDE))
+        assertTrue(SkyTapAccessibilityService.shouldFallbackToGestureOnMissingNode(AgentMode.TOUCH))
+        assertTrue(SkyTapAccessibilityService.currentUiChangeSeq() >= 0L)
+        assertEquals(120, SkyTapAccessibilityService.MAX_ELEMENTS)
+
+        val raw = (1..130).map { i ->
+            UiElement(
+                id = i,
+                role = "button",
+                text = "Item $i",
+                bounds = RectPx(0, i * 10, 100, i * 10 + 10),
+                clickable = true,
+                inDialog = (i == 125 || i == 128),
+                enabled = i != 128,
+                checked = i == 125
+            )
+        }
+        val prioritized = SkyTapAccessibilityService.prioritizeDialogElements(raw)
+        assertEquals(120, prioritized.size)
+        assertTrue(prioritized[0].inDialog)
+        assertEquals("Item 125", prioritized[0].text)
+        assertEquals(1, prioritized[0].id)
+        assertTrue(prioritized[0].checked)
+        assertTrue(prioritized[0].enabled)
+        assertTrue(prioritized[1].inDialog)
+        assertEquals("Item 128", prioritized[1].text)
+        assertEquals(2, prioritized[1].id)
+        assertFalse(prioritized[1].enabled)
+        assertFalse(prioritized[2].inDialog)
+        assertEquals(3, prioritized[2].id)
+    }
+
+    @Test
+    fun extendedUiStateAndModels_preserveDefaultsAndHelpers() {
+        val state = SkyTapUiState()
+        assertNull(state.answerCard)
+        assertNull(state.confirmTarget)
+        assertFalse(state.hasGuideMarks)
+        assertNull(state.runStartedAtMs)
+        assertNull(state.visionHintBanner)
+        assertEquals(0, state.sessionHistoryCount)
+
+        val appInfo = com.skytap.mobile.controller.InstalledAppInfo("com.whatsapp", "WhatsApp")
+        assertEquals("com.whatsapp", appInfo.packageName)
+        assertEquals("WhatsApp", appInfo.label)
+
+        val card = com.skytap.mobile.controller.AnswerCardState(markdown = "**Done**", isError = false)
+        assertEquals("**Done**", card.markdown)
+        assertFalse(card.isError)
+
+        val confirmTarget = com.skytap.core.agent.ConfirmTarget(
+            bounds = RectPx(10, 20, 110, 80),
+            pointX = 60,
+            pointY = 50,
+            label = "Pay Now"
+        )
+        val pending = PendingConfirmation(
+            summary = "Tap Pay Now",
+            reason = "Payment",
+            alwaysAsk = true,
+            timeoutMs = 10_000L,
+            deferred = CompletableDeferred(),
+            target = confirmTarget,
+            timeoutSec = 10
+        )
+        assertEquals(confirmTarget, pending.target)
+        assertEquals(10, pending.timeoutSec)
+        assertTrue(pending.shownAtMs > 0L)
+    }
+
+    @Test
+    fun controllerPureHelpers_pruneSessionHistoryAndRedactGoals() {
+        val now = 10_000_000L
+        val ttl = SkyTapController.SESSION_HISTORY_TTL_MS
+        val entries = listOf(
+            com.skytap.core.model.SessionHistoryEntry("old", "ok", AgentMode.ASSIST, now - ttl - 1),
+            com.skytap.core.model.SessionHistoryEntry("wrong mode", "ok", AgentMode.GUIDE, now - 1_000L)
+        ) + (1..8).map { i ->
+            com.skytap.core.model.SessionHistoryEntry("goal $i", "outcome $i", AgentMode.ASSIST, now - (10 - i) * 1_000L)
+        }
+
+        val pruned = SkyTapController.pruneSessionHistory(entries, AgentMode.ASSIST, now)
+        assertEquals(6, pruned.size)
+        assertEquals("goal 3", pruned.first().goal)
+        assertEquals("goal 8", pruned.last().goal)
+
+        assertEquals("type [redacted]", SkyTapController.redactGoalForSessionHistory("type my secret password 1234"))
+        assertEquals("type [redacted]", SkyTapController.redactGoalForSessionHistory("please enter OTP 998877"))
+        assertEquals("type [redacted]", SkyTapController.redactGoalForSessionHistory("type \"line1\nsecret line2\""))
+        assertFalse(
+            SkyTapController.redactGoalForSessionHistory("check key sk-abc123456789012345678901")
+                .contains("sk-abc123456789012345678901")
+        )
+
+        assertEquals(
+            "Hello world Click here",
+            SkyTapController.cleanMarkdownForInsertion("**Hello** `world`\n[Click here](https://evil.example)")
+        )
+        assertEquals(320L, SkyTapController.quietWindowForPace("careful"))
+        assertEquals(180L, SkyTapController.quietWindowForPace("normal"))
+        assertEquals(100L, SkyTapController.quietWindowForPace("fast"))
+    }
 }
+
 

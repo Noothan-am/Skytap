@@ -2,6 +2,16 @@ package com.skytap.core.model
 
 import com.skytap.core.safety.Redactor
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+
+/**
+ * Coordinate space used by a vision model when emitting screen coordinates.
+ */
+@Serializable
+enum class CoordinateSpace {
+    PIXELS,
+    NORM1000
+}
 
 /**
  * Operating mode controlling what SkyTap is permitted to do on the phone.
@@ -66,7 +76,9 @@ data class UiElement(
     val focused: Boolean = false,
     val isPassword: Boolean = false,
     val inDialog: Boolean = false,
-    val packageName: String = ""
+    val packageName: String = "",
+    val enabled: Boolean = true,
+    val checked: Boolean = false
 ) {
     private fun isSensitiveCredentialField(): Boolean {
         if (isPassword) return true
@@ -122,7 +134,9 @@ data class ScreenFrame(
     val elements: List<UiElement> = emptyList(),
     val passwordBounds: List<RectPx> = emptyList(),
     val isPasswordManagerForeground: Boolean = false,
-    val simulated: Boolean = false
+    val simulated: Boolean = false,
+    val imageWidth: Int = width,
+    val imageHeight: Int = height
 ) {
     fun elementById(id: Int): UiElement? = elements.firstOrNull { it.id == id }
 
@@ -140,6 +154,17 @@ data class ScreenFrame(
 
     fun focusedElement(): UiElement? = elements.firstOrNull { it.focused }
 }
+
+/**
+ * In-memory summary of a completed user request for cross-request conversational follow-ups.
+ */
+@Serializable
+data class SessionHistoryEntry(
+    val goal: String,
+    val outcome: String,
+    val mode: AgentMode,
+    val timestampMs: Long
+)
 
 @Serializable
 enum class ProviderVendor(
@@ -253,7 +278,19 @@ data class SkyTapConfig(
     val customBaseUrl: String = ProviderVendor.OPENAI_COMPATIBLE.defaultBaseUrl,
     val onboardingComplete: Boolean = false,
     val privacyConsentAccepted: Boolean = false,
-    val appNotes: Map<String, List<String>> = emptyMap()
+    val appNotes: Map<String, List<String>> = emptyMap(),
+    val confirmTimeoutSec: Int = 10,
+    val maxRunSeconds: Int = 120,
+    val ttsSpeechRate: Float = 1.0f,
+    val ttsVoiceName: String = "",
+    val autoListenOnAsk: Boolean = false,
+    val animationSpeed: String = "normal",
+    val actionPace: String = "normal",
+    val orbSize: String = "normal",
+    val showGuideDrawings: Boolean = true,
+    val themeMode: String = "system",
+    val orbEdge: String = "left",
+    val orbYFraction: Float = 0.28f
 ) {
     val providerSpec: ProviderSpec get() = ProviderSpec(providerVendor, model.ifBlank { providerVendor.defaultModel })
 
@@ -266,6 +303,25 @@ data class SkyTapConfig(
     fun notesForPackage(pkg: String): List<String> {
         if (pkg.isBlank()) return emptyList()
         return appNotes[pkg].orEmpty().take(5)
+    }
+
+    fun toJson(): String = CONFIG_JSON.encodeToString(serializer(), this)
+
+    companion object {
+        private val CONFIG_JSON = Json {
+            ignoreUnknownKeys = true
+            encodeDefaults = true
+            coerceInputValues = true
+        }
+
+        fun fromJson(raw: String): SkyTapConfig {
+            if (raw.isBlank()) return SkyTapConfig()
+            return try {
+                CONFIG_JSON.decodeFromString(serializer(), raw)
+            } catch (_: Exception) {
+                SkyTapConfig()
+            }
+        }
     }
 }
 

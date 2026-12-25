@@ -94,5 +94,20 @@
                 android:value="Floating voice-and-screen companion overlay for user-initiated accessibility automation" />
         </service>
 
+        <!-- Quick Settings tile to toggle Floating Companion from any app -->
+        <service
+            android:name=".service.SkyTapQuickSettingsTile"
+            android:exported="true"
+            android:icon="@drawable/ic_launcher_monochrome"
+            android:label="@string/qs_tile_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.quicksettings.ACTIVE_TILE"
+                android:value="true" />
+        </service>
+
     </application>
 </manifest>

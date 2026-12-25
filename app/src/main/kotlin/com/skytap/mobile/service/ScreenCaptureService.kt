@@ -25,11 +25,22 @@ import android.util.DisplayMetrics
 import android.view.WindowManager
 import androidx.core.app.ServiceCompat
 import com.skytap.core.model.RectPx
+import com.skytap.mobile.R
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.io.ByteArrayOutputStream
 import java.lang.ref.WeakReference
+
+/**
+ * Encoded screen capture frame paired with its exact JPEG pixel dimensions,
+ * enabling accurate model-space to physical-screen coordinate scaling.
+ */
+data class CapturedFrame(
+    val base64: String,
+    val width: Int,
+    val height: Int
+)
 
 /**
  * Foreground MediaProjection service capturing downscaled JPEG screen frames.
@@ -49,7 +60,9 @@ class ScreenCaptureService : Service() {
     private var densityDpi: Int = DisplayMetrics.DENSITY_DEFAULT
 
     private var lastFrameSampleHash: Long = 0L
-    private var lastEncodedBase64: String? = null
+    private var lastCapturedFrame: CapturedFrame? = null
+    private var lastFrameMaxLongEdge: Int = 1080
+    private var lastFrameQuality: Int = 78
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -82,8 +95,8 @@ class ScreenCaptureService : Service() {
         }
 
         val notification = Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("SkyTap Screen Vision Active")
-            .setContentText("Password fields & vaults are automatically blacked out")
+            .setContentTitle(getString(R.string.notif_capture_title))
+            .setContentText(getString(R.string.notif_capture_text))
             .setSmallIcon(android.R.drawable.ic_menu_camera)
             .setOngoing(true)
             .build()
@@ -169,7 +182,7 @@ class ScreenCaptureService : Service() {
             vd.resize(captureWidth, captureHeight, densityDpi)
             vd.surface = newReader.surface
             imageReader = newReader
-            lastEncodedBase64 = null
+            lastCapturedFrame = null
             lastFrameSampleHash = 0L
             oldReader?.close()
         }
@@ -204,24 +217,41 @@ class ScreenCaptureService : Service() {
     }
 
     /**
-     * Grab latest screen frame, blackout password fields, and return JPEG base64.
+     * Grab latest screen frame, blackout password fields, optionally downscale to [maxLongEdge],
+     * and return a [CapturedFrame] containing JPEG base64 plus exact encoded pixel dimensions.
      * Returns null if a password manager is foregrounded or projection isn't active.
      */
     @Synchronized
-    fun captureJpegBase64(
-        passwordBounds: List<RectPx>,
-        isPasswordManagerForeground: Boolean
-    ): String? {
+    fun captureJpegFrame(
+        passwordBounds: List<RectPx> = emptyList(),
+        maxLongEdge: Int = 1080,
+        quality: Int = 78,
+        isPasswordManagerForeground: Boolean = false
+    ): CapturedFrame? {
         if (isPasswordManagerForeground) return null
         val reader = imageReader ?: return null
+        val clampedMaxEdge = maxLongEdge.coerceAtLeast(320)
+        val clampedQuality = quality.coerceIn(30, 95)
+
         val image = runCatching { reader.acquireLatestImage() }.getOrNull()
         if (image == null) {
-            // Never return a stale cached frame when password fields are present
-            return if (passwordBounds.isEmpty()) lastEncodedBase64 else null
+            // Never return a stale cached frame when password fields are present or params changed
+            val cached = lastCapturedFrame
+            return if (
+                passwordBounds.isEmpty() &&
+                cached != null &&
+                lastFrameMaxLongEdge == clampedMaxEdge &&
+                lastFrameQuality == clampedQuality
+            ) {
+                cached
+            } else {
+                null
+            }
         }
 
         var rawBitmap: Bitmap? = null
         var cropped: Bitmap? = null
+        var scaled: Bitmap? = null
         try {
             val imgWidth = image.width
             val imgHeight = image.height
@@ -273,29 +303,69 @@ class ScreenCaptureService : Service() {
             }
 
             val sampleHash = computeSampleHash(workingBitmap)
-            if (passwordBounds.isEmpty() && sampleHash == lastFrameSampleHash && lastEncodedBase64 != null) {
-                return lastEncodedBase64
+            val cached = lastCapturedFrame
+            if (
+                passwordBounds.isEmpty() &&
+                sampleHash == lastFrameSampleHash &&
+                cached != null &&
+                lastFrameMaxLongEdge == clampedMaxEdge &&
+                lastFrameQuality == clampedQuality
+            ) {
+                return cached
+            }
+
+            val longEdge = maxOf(workingBitmap.width, workingBitmap.height)
+            val finalBitmap = if (longEdge > clampedMaxEdge) {
+                val scale = clampedMaxEdge.toFloat() / longEdge.toFloat()
+                val targetW = (workingBitmap.width * scale).toInt().coerceAtLeast(1)
+                val targetH = (workingBitmap.height * scale).toInt().coerceAtLeast(1)
+                Bitmap.createScaledBitmap(workingBitmap, targetW, targetH, true).also {
+                    scaled = it
+                }
+            } else {
+                workingBitmap
             }
 
             val out = ByteArrayOutputStream()
-            workingBitmap.compress(Bitmap.CompressFormat.JPEG, 72, out)
+            finalBitmap.compress(Bitmap.CompressFormat.JPEG, clampedQuality, out)
 
-            val encoded = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+            val frame = CapturedFrame(
+                base64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP),
+                width = finalBitmap.width,
+                height = finalBitmap.height
+            )
             if (passwordBounds.isEmpty()) {
                 lastFrameSampleHash = sampleHash
-                lastEncodedBase64 = encoded
+                lastCapturedFrame = frame
+                lastFrameMaxLongEdge = clampedMaxEdge
+                lastFrameQuality = clampedQuality
             } else {
                 // Never cache frames from password screens as unmasked fallback
                 lastFrameSampleHash = 0L
-                lastEncodedBase64 = null
+                lastCapturedFrame = null
             }
-            return encoded
+            return frame
         } finally {
+            if (scaled != null && !scaled!!.isRecycled) scaled!!.recycle()
             if (cropped != null && !cropped.isRecycled) cropped.recycle()
             if (rawBitmap != null && !rawBitmap.isRecycled) rawBitmap.recycle()
             image.close()
         }
     }
+
+    /**
+     * Backwards-compatible wrapper returning only the JPEG base64 string.
+     */
+    @Synchronized
+    fun captureJpegBase64(
+        passwordBounds: List<RectPx>,
+        isPasswordManagerForeground: Boolean
+    ): String? = captureJpegFrame(
+        passwordBounds = passwordBounds,
+        maxLongEdge = 1080,
+        quality = 78,
+        isPasswordManagerForeground = isPasswordManagerForeground
+    )?.base64
 
     private fun computeSampleHash(bmp: Bitmap): Long {
         var h = 1125899906842597L
@@ -316,7 +386,7 @@ class ScreenCaptureService : Service() {
     @Synchronized
     private fun teardown() {
         _isCapturing.value = false
-        lastEncodedBase64 = null
+        lastCapturedFrame = null
         lastFrameSampleHash = 0L
         runCatching { virtualDisplay?.release() }
         virtualDisplay = null
@@ -373,4 +443,3 @@ class ScreenCaptureService : Service() {
         }
     }
 }
-

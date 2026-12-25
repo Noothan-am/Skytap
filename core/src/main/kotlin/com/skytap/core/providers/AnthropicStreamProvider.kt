@@ -26,6 +26,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.IOException
 
 /**
  * Thin HTTP SSE client for Anthropic Messages API (`POST /v1/messages`).
@@ -41,8 +42,13 @@ class AnthropicStreamProvider(
     private val json = Json { ignoreUnknownKeys = true }
 
     override fun streamCommands(request: PlannerRequest): Flow<String> = flow {
+        val effectiveRequest = if (request.coordinateSpace == coordinateSpace) {
+            request
+        } else {
+            request.copy(coordinateSpace = coordinateSpace)
+        }
         val userContent = buildJsonArray {
-            val b64 = request.frame.jpegBase64
+            val b64 = effectiveRequest.frame.jpegBase64
             if (!b64.isNullOrBlank()) {
                 add(buildJsonObject {
                     put("type", JsonPrimitive("image"))
@@ -55,16 +61,25 @@ class AnthropicStreamProvider(
             }
             add(buildJsonObject {
                 put("type", JsonPrimitive("text"))
-                put("text", JsonPrimitive(PromptBuilder.buildUserMessage(request)))
+                put("text", JsonPrimitive(PromptBuilder.buildUserMessage(effectiveRequest)))
             })
         }
 
         val payload = buildJsonObject {
             put("model", JsonPrimitive(model))
-            put("max_tokens", JsonPrimitive(512))
+            put("max_tokens", JsonPrimitive(effectiveRequest.maxTokens.coerceAtLeast(1)))
             put("stream", JsonPrimitive(true))
             put("temperature", JsonPrimitive(0.1))
-            put("system", JsonPrimitive(PromptBuilder.buildSystemPrompt(request.mode, request.languageHint)))
+            put(
+                "system",
+                JsonPrimitive(
+                    PromptBuilder.buildSystemPrompt(
+                        effectiveRequest.mode,
+                        effectiveRequest.languageHint,
+                        coordinateSpace
+                    )
+                )
+            )
             put("messages", buildJsonArray {
                 add(buildJsonObject {
                     put("role", JsonPrimitive("user"))
@@ -105,17 +120,23 @@ class AnthropicStreamProvider(
                             val rawBody = response.body?.string().orEmpty()
                             val scrubbedBody = Redactor.scrubError(rawBody, knownKeys).take(300)
                             val safeMsg = Redactor.scrubError("HTTP ${response.code} from anthropic: $scrubbedBody", knownKeys)
-                            throw ProviderException(safeMsg)
+                            val retryAfter = parseRetryAfterSeconds(response.header("Retry-After"))
+                            throw ProviderException(
+                                message = safeMsg,
+                                httpStatus = response.code,
+                                retryAfterSeconds = retryAfter,
+                                transient = isTransientHttpStatus(response.code)
+                            )
                         }
                         val source = response.body?.source()
-                            ?: throw ProviderException("Empty response stream from anthropic")
+                            ?: throw ProviderException("Empty response stream from anthropic", transient = true)
 
                         while (currentCoroutineContext().isActive && !source.exhausted()) {
                             val line = source.readUtf8Line() ?: break
                             if (!line.startsWith("data:")) continue
                             val data = line.removePrefix("data:").trim()
                             if (data.isEmpty()) continue
-                            extractDelta(data, knownKeys)?.let { chunk ->
+                            extractDelta(data, knownKeys, request.meta)?.let { chunk ->
                                 if (chunk.isNotEmpty()) emit(chunk)
                             }
                         }
@@ -136,11 +157,15 @@ class AnthropicStreamProvider(
             val rawMessage = e.message ?: e::class.simpleName.orEmpty()
             val safeMsg = Redactor.scrubError("anthropic stream error: $rawMessage", knownKeys)
             val safeCause = if (Redactor.scrubError(rawMessage, knownKeys) == rawMessage) e else null
-            throw ProviderException(safeMsg, safeCause)
+            throw ProviderException(
+                message = safeMsg,
+                cause = safeCause,
+                transient = e is IOException
+            )
         }
     }.flowOn(Dispatchers.IO)
 
-    private fun extractDelta(dataJson: String, knownKeys: List<String>): String? {
+    private fun extractDelta(dataJson: String, knownKeys: List<String>, meta: StreamMeta?): String? {
         val root = try {
             json.parseToJsonElement(dataJson).jsonObject
         } catch (_: Exception) {
@@ -153,7 +178,18 @@ class AnthropicStreamProvider(
             val errMsg = errObj?.get("message")?.jsonPrimitive?.contentOrNull
             val detail = listOfNotNull(errType, errMsg).joinToString(": ").ifBlank { dataJson }
             val scrubbed = Redactor.scrubError(detail, knownKeys).take(300)
-            throw ProviderException(Redactor.scrubError("anthropic stream error: $scrubbed", knownKeys))
+            val transientErr = errType == "overloaded_error" || errType == "rate_limit_error" || errType == "api_error"
+            throw ProviderException(
+                message = Redactor.scrubError("anthropic stream error: $scrubbed", knownKeys),
+                transient = transientErr
+            )
+        }
+        if (type == "message_delta") {
+            val delta = root["delta"] as? JsonObject
+            if (delta?.get("stop_reason")?.jsonPrimitive?.contentOrNull == "max_tokens") {
+                meta?.truncated = true
+            }
+            return null
         }
         if (type != "content_block_delta") return null
         val delta = root["delta"] as? JsonObject ?: return null

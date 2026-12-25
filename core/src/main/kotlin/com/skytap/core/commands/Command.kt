@@ -58,6 +58,11 @@ sealed class MobileCommand {
         override val isGuideAllowed = false
     }
 
+    data class ElementDoubleTap(val elementId: Int) : MobileCommand() {
+        override val isMutating = true
+        override val isGuideAllowed = false
+    }
+
     data class ElementLongPress(val elementId: Int) : MobileCommand() {
         override val isMutating = true
         override val isGuideAllowed = false
@@ -104,12 +109,43 @@ sealed class MobileCommand {
         override val isGuideAllowed = true
     }
 
-    data class Circle(val x: Int, val y: Int, val radius: Int) : MobileCommand() {
+    data class Circle(val x: Int, val y: Int, val radius: Int, val label: String = "") : MobileCommand() {
         override val isMutating = false
         override val isGuideAllowed = true
     }
 
-    data class Highlight(val x: Int, val y: Int, val width: Int, val height: Int) : MobileCommand() {
+    data class ElementCircle(val elementId: Int, val label: String = "") : MobileCommand() {
+        override val isMutating = false
+        override val isGuideAllowed = true
+    }
+
+    data class Highlight(
+        val x: Int,
+        val y: Int,
+        val width: Int,
+        val height: Int,
+        val label: String = ""
+    ) : MobileCommand() {
+        override val isMutating = false
+        override val isGuideAllowed = true
+    }
+
+    data class ElementHighlight(val elementId: Int, val label: String = "") : MobileCommand() {
+        override val isMutating = false
+        override val isGuideAllowed = true
+    }
+
+    data class ElementBox(val elementId: Int, val label: String = "") : MobileCommand() {
+        override val isMutating = false
+        override val isGuideAllowed = true
+    }
+
+    data class StepBadge(val step: Int, val x: Int, val y: Int, val label: String = "") : MobileCommand() {
+        override val isMutating = false
+        override val isGuideAllowed = true
+    }
+
+    data class ElementStepBadge(val step: Int, val elementId: Int, val label: String = "") : MobileCommand() {
         override val isMutating = false
         override val isGuideAllowed = true
     }
@@ -120,6 +156,16 @@ sealed class MobileCommand {
     }
 
     data object ClearOverlay : MobileCommand() {
+        override val isMutating = false
+        override val isGuideAllowed = true
+    }
+
+    data class Note(val text: String) : MobileCommand() {
+        override val isMutating = false
+        override val isGuideAllowed = true
+    }
+
+    data class Answer(val text: String) : MobileCommand() {
         override val isMutating = false
         override val isGuideAllowed = true
     }
@@ -152,6 +198,10 @@ sealed class MobileCommand {
             val el = elements.firstOrNull { it.id == elementId }
             if (el != null) "press #$elementId (${el.shortDescribe()})" else "press #$elementId"
         }
+        is ElementDoubleTap -> {
+            val el = elements.firstOrNull { it.id == elementId }
+            if (el != null) "double_tap #$elementId (${el.shortDescribe()})" else "double_tap #$elementId"
+        }
         is ElementLongPress -> {
             val el = elements.firstOrNull { it.id == elementId }
             if (el != null) "long_press #$elementId (${el.shortDescribe()})" else "long_press #$elementId"
@@ -171,10 +221,23 @@ sealed class MobileCommand {
         is Wait -> "wait ${ms}ms"
         is PointAt -> if (label.isNotBlank()) "point $x $y \"$label\"" else "point $x $y"
         is ElementPoint -> if (label.isNotBlank()) "point #$elementId \"$label\"" else "point #$elementId"
-        is Circle -> "circle $x $y r=$radius"
-        is Highlight -> "highlight $x $y ${width}x${height}"
+        is Circle -> if (label.isNotBlank()) "circle $x $y r=$radius \"$label\"" else "circle $x $y r=$radius"
+        is ElementCircle -> if (label.isNotBlank()) "circle #$elementId \"$label\"" else "circle #$elementId"
+        is Highlight -> if (label.isNotBlank()) "highlight $x $y ${width}x${height} \"$label\"" else "highlight $x $y ${width}x${height}"
+        is ElementHighlight -> if (label.isNotBlank()) "highlight #$elementId \"$label\"" else "highlight #$elementId"
+        is ElementBox -> if (label.isNotBlank()) "box #$elementId \"$label\"" else "box #$elementId"
+        is StepBadge -> if (label.isNotBlank()) "step $step $x $y \"$label\"" else "step $step $x $y"
+        is ElementStepBadge -> if (label.isNotBlank()) "step $step #$elementId \"$label\"" else "step $step #$elementId"
         is Arrow -> "arrow ($x1,$y1) -> ($x2,$y2)"
         is ClearOverlay -> "clear"
+        is Note -> {
+            val safe = Redactor.redactFreeText(text).replace('\n', ' ').trim().take(160)
+            "note \"$safe\""
+        }
+        is Answer -> {
+            val safe = Redactor.redactFreeText(text).replace('\n', ' ').trim().take(160)
+            "answer \"$safe\""
+        }
         is Say -> "say \"$text\""
         is Done -> "done \"$summary\""
     }

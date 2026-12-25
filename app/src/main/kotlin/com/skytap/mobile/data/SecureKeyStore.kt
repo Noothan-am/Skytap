@@ -112,19 +112,14 @@ class SecureKeyStore(context: Context) : ApiKeyLookup {
 
 class ConfigStore(context: Context) {
     private val prefs = context.getSharedPreferences("skytap_config", Context.MODE_PRIVATE)
-    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
     fun load(): SkyTapConfig {
         val raw = prefs.getString("config_json", null) ?: return SkyTapConfig()
-        return try {
-            json.decodeFromString<SkyTapConfig>(raw)
-        } catch (_: Exception) {
-            SkyTapConfig()
-        }
+        return SkyTapConfig.fromJson(raw)
     }
 
     fun save(config: SkyTapConfig) {
-        prefs.edit().putString("config_json", json.encodeToString(config)).apply()
+        prefs.edit().putString("config_json", config.toJson()).apply()
     }
 }
 

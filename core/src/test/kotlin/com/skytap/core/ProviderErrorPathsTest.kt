@@ -757,7 +757,7 @@ class ProviderErrorPathsTest {
 
     @Test
     fun `PromptBuilder never leaks password element text and caps elements and history`() {
-        val manyElements = (1..80).map { i ->
+        val manyElements = (1..140).map { i ->
             UiElement(i, "button", text = "Btn $i", bounds = RectPx(0, i * 10, 100, i * 10 + 10), clickable = true)
         }
         val manyHistory = (1..8).map { i -> TurnHistoryEntry(i, listOf("scroll down"), "executed") }
@@ -781,7 +781,8 @@ class ProviderErrorPathsTest {
         assertTrue(userMsg.contains("{edit,PASSWORD}"))
         assertFalse("History should only include last 5 turns", userMsg.contains("Turn 1:"))
         assertTrue(userMsg.contains("Turn 8:"))
-        assertFalse("Elements should be capped at 65", userMsg.contains("#70 "))
+        assertTrue("Elements up to cap (120) should be included", userMsg.contains("#115 "))
+        assertFalse("Elements should be capped at 120", userMsg.contains("#125 "))
     }
 
     @Test

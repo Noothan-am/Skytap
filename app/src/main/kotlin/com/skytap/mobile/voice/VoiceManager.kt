@@ -9,15 +9,19 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 /**
  * On-device Android SpeechRecognizer (streaming partial transcripts, zero STT API key)
- * + optional TextToSpeech spoken replies (off by default, interrupted immediately on touch/stop).
+ * + optional TextToSpeech spoken replies (queued via QUEUE_ADD so `done` doesn't cut off `say`,
+ * customizable rate/voice, utterance completion callbacks for echo-free auto-listen, and
+ * immediate barge-in interruption on touch/listen/Emergency Stop).
  */
 class VoiceManager(private val context: Context) {
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -26,9 +30,21 @@ class VoiceManager(private val context: Context) {
     @Volatile
     private var ttsReady = false
     private val sessionCounter = AtomicLong(0L)
+    private val utteranceCounter = AtomicLong(0L)
+    private val pendingUtterances = ConcurrentHashMap<String, UtteranceCallback>()
+
+    @Volatile
+    private var configuredSpeechRate: Float = 1.0f
+    @Volatile
+    private var configuredVoiceName: String = ""
+
+    private class UtteranceCallback(val onFinished: (() -> Unit)?)
 
     private val _isListening = MutableStateFlow(false)
     val isListening: StateFlow<Boolean> = _isListening.asStateFlow()
+
+    private val _isSpeaking = MutableStateFlow(false)
+    val isSpeaking: StateFlow<Boolean> = _isSpeaking.asStateFlow()
 
     private val _partialTranscript = MutableStateFlow("")
     val partialTranscript: StateFlow<String> = _partialTranscript.asStateFlow()
@@ -39,14 +55,52 @@ class VoiceManager(private val context: Context) {
     init {
         mainHandler.post {
             runCatching {
-                tts = TextToSpeech(context.applicationContext) { status ->
+                val engine = TextToSpeech(context.applicationContext) { status ->
                     val ready = (status == TextToSpeech.SUCCESS)
                     ttsReady = ready
                     if (ready) {
                         runCatching { tts?.language = Locale.getDefault() }
+                        applySpeechRateInternal(configuredSpeechRate)
+                        if (configuredVoiceName.isNotBlank()) {
+                            applyVoiceNameInternal(configuredVoiceName)
+                        }
                     }
                 }
+                engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) {
+                        if (utteranceId != null && pendingUtterances.containsKey(utteranceId)) {
+                            _isSpeaking.value = true
+                        }
+                    }
+
+                    override fun onDone(utteranceId: String?) {
+                        completeUtterance(utteranceId, invokeCallback = true)
+                    }
+
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(utteranceId: String?) {
+                        completeUtterance(utteranceId, invokeCallback = true)
+                    }
+
+                    override fun onError(utteranceId: String?, errorCode: Int) {
+                        completeUtterance(utteranceId, invokeCallback = true)
+                    }
+
+                    override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                        completeUtterance(utteranceId, invokeCallback = !interrupted)
+                    }
+                })
+                tts = engine
             }
+        }
+    }
+
+    private fun completeUtterance(utteranceId: String?, invokeCallback: Boolean) {
+        val entry = if (utteranceId != null) pendingUtterances.remove(utteranceId) else null
+        _isSpeaking.value = pendingUtterances.isNotEmpty()
+        val cb = entry?.onFinished
+        if (invokeCallback && cb != null) {
+            mainHandler.post { cb() }
         }
     }
 
@@ -184,18 +238,102 @@ class VoiceManager(private val context: Context) {
         }
     }
 
-    fun speak(text: String) {
-        if (!ttsReady || text.isBlank()) return
+    /**
+     * Set TTS speech rate clamped to [0.6f..1.8f]. Safe to call before TTS finishes initializing.
+     */
+    fun setSpeechRate(rate: Float) {
+        val clamped = rate.coerceIn(MIN_SPEECH_RATE, MAX_SPEECH_RATE)
+        configuredSpeechRate = clamped
         mainHandler.post {
-            if (!ttsReady) return@post
-            runCatching {
-                tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "skytap_${System.currentTimeMillis()}")
+            if (ttsReady) {
+                applySpeechRateInternal(clamped)
             }
         }
     }
 
-    fun stopSpeaking() {
+    /**
+     * Select an installed on-device voice by name, or blank to restore the system default voice.
+     */
+    fun setVoiceName(name: String) {
+        val trimmed = name.trim()
+        configuredVoiceName = trimmed
         mainHandler.post {
+            if (ttsReady) {
+                applyVoiceNameInternal(trimmed)
+            }
+        }
+    }
+
+    /**
+     * Returns sorted names of installed on-device voices (never requiring a network roundtrip).
+     */
+    fun availableLocalVoices(): List<String> {
+        if (!ttsReady) return emptyList()
+        return runCatching {
+            tts?.voices
+                ?.asSequence()
+                ?.filter { voice ->
+                    !voice.isNetworkConnectionRequired &&
+                        (voice.features == null || !voice.features.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED))
+                }
+                ?.map { it.name }
+                ?.distinct()
+                ?.sorted()
+                ?.toList()
+                .orEmpty()
+        }.getOrDefault(emptyList())
+    }
+
+    /**
+     * Queue spoken text using [TextToSpeech.QUEUE_ADD] so consecutive replies play in order.
+     * [onFinished], if provided, is invoked on the main thread when this utterance finishes
+     * naturally (never invoked if interrupted via [stopSpeaking]).
+     */
+    @JvmOverloads
+    fun speak(text: String, onFinished: (() -> Unit)? = null) {
+        val cleaned = text.trim()
+        if (cleaned.isEmpty()) return
+        if (!ttsReady) {
+            if (onFinished != null) {
+                mainHandler.post { onFinished() }
+            }
+            return
+        }
+        mainHandler.post {
+            if (!ttsReady) {
+                onFinished?.invoke()
+                return@post
+            }
+            val utteranceId = "skytap_${utteranceCounter.incrementAndGet()}"
+            pendingUtterances[utteranceId] = UtteranceCallback(onFinished)
+            val result = runCatching {
+                tts?.speak(cleaned, TextToSpeech.QUEUE_ADD, null, utteranceId) ?: TextToSpeech.ERROR
+            }.getOrDefault(TextToSpeech.ERROR)
+            if (result != TextToSpeech.SUCCESS) {
+                pendingUtterances.remove(utteranceId)
+                _isSpeaking.value = pendingUtterances.isNotEmpty()
+                onFinished?.invoke()
+            } else {
+                _isSpeaking.value = true
+            }
+        }
+    }
+
+    /**
+     * Interrupt any queued speech and play a short sample reply with the active rate & voice.
+     */
+    @JvmOverloads
+    fun speakTestReply(onFinished: (() -> Unit)? = null) {
+        stopSpeaking()
+        speak(TEST_REPLY_PHRASE, onFinished)
+    }
+
+    fun stopSpeaking() {
+        pendingUtterances.clear()
+        _isSpeaking.value = false
+        mainHandler.post {
+            pendingUtterances.clear()
+            _isSpeaking.value = false
             runCatching { tts?.stop() }
         }
     }
@@ -203,10 +341,34 @@ class VoiceManager(private val context: Context) {
     fun shutdown() {
         sessionCounter.incrementAndGet()
         ttsReady = false
+        pendingUtterances.clear()
+        _isSpeaking.value = false
         mainHandler.post {
             destroyRecognizerInternal()
+            pendingUtterances.clear()
+            _isSpeaking.value = false
             runCatching { tts?.stop(); tts?.shutdown() }
             tts = null
+        }
+    }
+
+    private fun applySpeechRateInternal(rate: Float) {
+        runCatching { tts?.setSpeechRate(rate) }
+    }
+
+    private fun applyVoiceNameInternal(name: String) {
+        val engine = tts ?: return
+        runCatching {
+            if (name.isBlank()) {
+                engine.language = Locale.getDefault()
+                return
+            }
+            val match = engine.voices?.firstOrNull { voice ->
+                voice.name == name && !voice.isNetworkConnectionRequired
+            }
+            if (match != null) {
+                engine.voice = match
+            }
         }
     }
 
@@ -216,5 +378,10 @@ class VoiceManager(private val context: Context) {
         _isListening.value = false
         _rmsDb.value = 0f
     }
-}
 
+    companion object {
+        const val MIN_SPEECH_RATE = 0.6f
+        const val MAX_SPEECH_RATE = 1.8f
+        private const val TEST_REPLY_PHRASE = "SkyTap voice is ready."
+    }
+}

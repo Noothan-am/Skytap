@@ -29,6 +29,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withTimeoutOrNull
 import java.lang.ref.WeakReference
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 
 /**
@@ -52,9 +53,20 @@ class SkyTapAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        val pkg = event?.packageName?.toString()
+        if (event == null) return
+        val pkg = event.packageName?.toString()
         if (!pkg.isNullOrBlank() && pkg != packageName) {
             _foregroundPackage.value = pkg
+        }
+        val eventType = event.eventType
+        if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+            eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
+            eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED ||
+            eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED
+        ) {
+            if (pkg != packageName) {
+                uiChangeCounter.incrementAndGet()
+            }
         }
     }
 
@@ -199,7 +211,10 @@ class SkyTapAccessibilityService : AccessibilityService() {
                         cls.contains("Dialog", ignoreCase = true) ||
                         cls.contains("Alert", ignoreCase = true)
 
-                    if (item.collectElements && elements.size < MAX_ELEMENTS && item.depth <= MAX_ELEMENT_DEPTH) {
+                    val canCollectElement = item.collectElements &&
+                        item.depth <= MAX_ELEMENT_DEPTH &&
+                        (elements.size < MAX_ELEMENTS || (dialogHere && elements.size < MAX_COLLECT_CANDIDATES))
+                    if (canCollectElement) {
                         val role = simplifyRole(cls)
                         val rawText = if (isPass) "" else node.text?.toString().orEmpty().trim()
                         val desc = if (isPass) "" else node.contentDescription?.toString().orEmpty().trim()
@@ -228,7 +243,9 @@ class SkyTapAccessibilityService : AccessibilityService() {
                                     focused = node.isFocused,
                                     isPassword = isPass,
                                     inDialog = dialogHere,
-                                    packageName = node.packageName?.toString().orEmpty()
+                                    packageName = node.packageName?.toString().orEmpty(),
+                                    enabled = node.isEnabled,
+                                    checked = node.isChecked || node.isSelected
                                 )
                             )
                         }
@@ -265,12 +282,14 @@ class SkyTapAccessibilityService : AccessibilityService() {
             scanTree(otherRoot, collectElements = false)
         }
 
+        val orderedElements = prioritizeDialogElements(elements, MAX_ELEMENTS)
+
         return ScreenFrame(
             width = screenWidth,
             height = screenHeight,
             packageName = activePkg,
             appLabel = appLabel,
-            elements = elements,
+            elements = orderedElements,
             passwordBounds = passwordBounds,
             isPasswordManagerForeground = isPasswordMgr
         )
@@ -333,10 +352,17 @@ class SkyTapAccessibilityService : AccessibilityService() {
 
             is MobileCommand.ElementPress -> {
                 val target = frame.elementById(command.elementId)
-                    ?: return ExecutionResult(false, "Element #${command.elementId} no longer found")
+                    ?: return ExecutionResult(false, staleTargetMessage(command.elementId))
                 val node = findLiveNode(target, requiredCapability = NodeCapability.CLICKABLE)
+                if (node == null) {
+                    if (shouldFallbackToGestureOnMissingNode(mode)) {
+                        val tapOk = dispatchTapGesture(target.bounds.centerX.toFloat(), target.bounds.centerY.toFloat(), 60L)
+                        return ExecutionResult(tapOk, if (tapOk) "Tapped #${command.elementId} bounds" else "Could not press #${command.elementId}")
+                    }
+                    return ExecutionResult(false, staleTargetMessage(command.elementId))
+                }
                 val axOk = try {
-                    node?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true
+                    node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                 } finally {
                     recycleIfNeeded(node)
                 }
@@ -345,6 +371,41 @@ class SkyTapAccessibilityService : AccessibilityService() {
                 } else {
                     val tapOk = dispatchTapGesture(target.bounds.centerX.toFloat(), target.bounds.centerY.toFloat(), 60L)
                     ExecutionResult(tapOk, if (tapOk) "Tapped #${command.elementId} bounds" else "Could not press #${command.elementId}")
+                }
+            }
+
+            is MobileCommand.ElementDoubleTap -> {
+                val target = frame.elementById(command.elementId)
+                    ?: return ExecutionResult(false, staleTargetMessage(command.elementId))
+                val node = findLiveNode(target, requiredCapability = NodeCapability.CLICKABLE)
+                    ?: return ExecutionResult(false, staleTargetMessage(command.elementId))
+                val firstAx = try {
+                    node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                } finally {
+                    recycleIfNeeded(node)
+                }
+                if (firstAx) {
+                    kotlinx.coroutines.delay(90L)
+                    val secondNode = findLiveNode(target, requiredCapability = NodeCapability.CLICKABLE)
+                    val secondAx = try {
+                        secondNode?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true
+                    } finally {
+                        recycleIfNeeded(secondNode)
+                    }
+                    if (secondAx) {
+                        ExecutionResult(true, "Double-tapped #${command.elementId} via Accessibility")
+                    } else {
+                        val secondTap = dispatchTapGesture(target.bounds.centerX.toFloat(), target.bounds.centerY.toFloat(), 50L)
+                        ExecutionResult(secondTap, if (secondTap) "Double-tapped #${command.elementId}" else "Second tap failed on #${command.elementId}")
+                    }
+                } else {
+                    val first = dispatchTapGesture(target.bounds.centerX.toFloat(), target.bounds.centerY.toFloat(), 50L)
+                    kotlinx.coroutines.delay(90L)
+                    val second = dispatchTapGesture(target.bounds.centerX.toFloat(), target.bounds.centerY.toFloat(), 50L)
+                    ExecutionResult(
+                        first && second,
+                        if (first && second) "Double-tapped #${command.elementId} bounds" else "Double-tap failed on #${command.elementId}"
+                    )
                 }
             }
 
@@ -466,9 +527,16 @@ class SkyTapAccessibilityService : AccessibilityService() {
             is MobileCommand.PointAt,
             is MobileCommand.ElementPoint,
             is MobileCommand.Circle,
+            is MobileCommand.ElementCircle,
             is MobileCommand.Highlight,
+            is MobileCommand.ElementHighlight,
+            is MobileCommand.ElementBox,
+            is MobileCommand.StepBadge,
+            is MobileCommand.ElementStepBadge,
             is MobileCommand.Arrow,
             is MobileCommand.ClearOverlay,
+            is MobileCommand.Note,
+            is MobileCommand.Answer,
             is MobileCommand.Wait,
             is MobileCommand.Say,
             is MobileCommand.Done -> ExecutionResult(true, "Handled overlay/non-mutating step")
@@ -674,13 +742,16 @@ class SkyTapAccessibilityService : AccessibilityService() {
     }
 
     companion object {
-        private const val MAX_ELEMENTS = 85
+        internal const val MAX_ELEMENTS = 120
+        private const val MAX_COLLECT_CANDIDATES = 240
         private const val MAX_ELEMENT_DEPTH = 24
         private const val MAX_SEARCH_DEPTH = 48
         private const val MAX_SCAN_NODES = 2_000
 
         @Volatile
         private var instanceRef = WeakReference<SkyTapAccessibilityService>(null)
+
+        private val uiChangeCounter = AtomicLong(0L)
 
         private val _isConnected = MutableStateFlow(false)
         val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
@@ -689,6 +760,22 @@ class SkyTapAccessibilityService : AccessibilityService() {
         val foregroundPackage: StateFlow<String> = _foregroundPackage.asStateFlow()
 
         fun current(): SkyTapAccessibilityService? = instanceRef.get()
+
+        fun currentUiChangeSeq(): Long = uiChangeCounter.get()
+
+        internal fun staleTargetMessage(elementId: Int): String =
+            "stale_target: element #$elementId no longer on screen"
+
+        internal fun shouldFallbackToGestureOnMissingNode(mode: AgentMode): Boolean =
+            mode == AgentMode.TOUCH
+
+        internal fun prioritizeDialogElements(
+            elements: List<UiElement>,
+            maxElements: Int = MAX_ELEMENTS
+        ): List<UiElement> = elements
+            .sortedByDescending { it.inDialog }
+            .take(maxElements.coerceAtLeast(0))
+            .mapIndexed { idx, el -> el.copy(id = idx + 1) }
 
         internal fun sanitizeCoord(value: Float): Float =
             if (value.isNaN() || value.isInfinite()) 0f else value.coerceAtLeast(0f)

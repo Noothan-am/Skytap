@@ -1,6 +1,9 @@
 package com.skytap.core.commands
 
+import com.skytap.core.model.CoordinateSpace
 import com.skytap.core.model.UiElement
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /**
  * Lenient incremental line parser for streamed model outputs.
@@ -13,7 +16,10 @@ import com.skytap.core.model.UiElement
 class StreamingLineParser(
     private val validElementIds: Set<Int> = emptySet(),
     private val maxWidth: Int = 10_000,
-    private val maxHeight: Int = 10_000
+    private val maxHeight: Int = 10_000,
+    private val coordinateSpace: CoordinateSpace = CoordinateSpace.PIXELS,
+    private val imageWidth: Int = maxWidth,
+    private val imageHeight: Int = maxHeight
 ) {
     private val buffer = StringBuilder()
     private val _prose = mutableListOf<String>()
@@ -77,7 +83,7 @@ class StreamingLineParser(
         return try {
             parseVerb(verb, rest)
         } catch (e: IllegalArgumentException) {
-            val safeLine = if (verb == "type") "$verb [REDACTED]" else cleaned
+            val safeLine = if (verb == "type" || verb == "note" || verb == "answer") "$verb [REDACTED]" else cleaned
             _errors.add("Invalid line '$safeLine': ${e.message}")
             null
         }
@@ -91,12 +97,18 @@ class StreamingLineParser(
                 MobileCommand.ElementPress(el.first)
             } else {
                 val nums = parseInts(rest, 2)
-                MobileCommand.Tap(clampX(nums[0]), clampY(nums[1]))
+                MobileCommand.Tap(mapX(nums[0]), mapY(nums[1]))
             }
         }
         "double_tap" -> {
-            val nums = parseInts(rest, 2)
-            MobileCommand.DoubleTap(clampX(nums[0]), clampY(nums[1]))
+            val el = parseElementPrefix(rest)
+            if (el != null) {
+                requireValidElement(el.first)
+                MobileCommand.ElementDoubleTap(el.first)
+            } else {
+                val nums = parseInts(rest, 2)
+                MobileCommand.DoubleTap(mapX(nums[0]), mapY(nums[1]))
+            }
         }
         "long_press" -> {
             val el = parseElementPrefix(rest)
@@ -106,7 +118,7 @@ class StreamingLineParser(
             } else {
                 val nums = parseInts(rest, 2, maxCount = 3)
                 val dur = if (nums.size >= 3) nums[2].toLong().coerceIn(300L, 4_000L) else 650L
-                MobileCommand.LongPress(clampX(nums[0]), clampY(nums[1]), dur)
+                MobileCommand.LongPress(mapX(nums[0]), mapY(nums[1]), dur)
             }
         }
         "press" -> {
@@ -130,8 +142,8 @@ class StreamingLineParser(
             val nums = parseInts(rest, 4, maxCount = 5)
             val dur = if (nums.size >= 5) nums[4].toLong().coerceIn(80L, 3_000L) else 320L
             MobileCommand.Swipe(
-                clampX(nums[0]), clampY(nums[1]),
-                clampX(nums[2]), clampY(nums[3]),
+                mapX(nums[0]), mapY(nums[1]),
+                mapX(nums[2]), mapY(nums[3]),
                 dur
             )
         }
@@ -144,12 +156,44 @@ class StreamingLineParser(
                 MobileCommand.ElementScroll(el.first, dir)
             } else {
                 val tokens = rest.split(ARG_SEPARATORS).filter { it.isNotBlank() }
-                val dir = parseDirection(tokens.firstOrNull() ?: "down")
-                val amount = tokens.getOrNull(1)?.toFloatOrNull()
-                    ?.takeUnless { it.isNaN() }
-                    ?.coerceIn(0.15f, 1.0f)
-                    ?: 0.55f
-                MobileCommand.Scroll(dir, amount)
+                if (tokens.size == 4 && tokens.all { NUM_EXACT.matches(it) }) {
+                    // Vision-LLM 4-number fallback: scroll X Y DX DY (DY > 0 scrolls down)
+                    parseNumberToInt(tokens[0])
+                    parseNumberToInt(tokens[1])
+                    val dx = parseNumberToInt(tokens[2])
+                    val dy = parseNumberToInt(tokens[3])
+                    require(dx != 0 || dy != 0) { "scroll X Y DX DY requires non-zero DX or DY" }
+                    val vertical = abs(dy) >= abs(dx)
+                    val dir = if (vertical) {
+                        if (dy > 0) ScrollDirection.DOWN else ScrollDirection.UP
+                    } else {
+                        if (dx > 0) ScrollDirection.RIGHT else ScrollDirection.LEFT
+                    }
+                    val mag = if (vertical) abs(dy) else abs(dx)
+                    val fraction = if (mag <= 10) {
+                        (mag * 15).coerceIn(25, 85) / 100f
+                    } else {
+                        val refDim = if (coordinateSpace == CoordinateSpace.NORM1000) {
+                            1000f
+                        } else {
+                            val dim = if (vertical) {
+                                if (imageHeight > 0) imageHeight else maxHeight
+                            } else {
+                                if (imageWidth > 0) imageWidth else maxWidth
+                            }
+                            dim.coerceAtLeast(1).toFloat()
+                        }
+                        (mag.toFloat() / refDim).coerceIn(0.15f, 1.0f)
+                    }
+                    MobileCommand.Scroll(dir, fraction)
+                } else {
+                    val dir = parseDirection(tokens.firstOrNull() ?: "down")
+                    val amount = tokens.getOrNull(1)?.toFloatOrNull()
+                        ?.takeUnless { it.isNaN() }
+                        ?.coerceIn(0.15f, 1.0f)
+                        ?: 0.55f
+                    MobileCommand.Scroll(dir, amount)
+                }
             }
         }
         "type" -> {
@@ -182,41 +226,115 @@ class StreamingLineParser(
             val el = parseElementPrefix(rest)
             if (el != null) {
                 requireValidElement(el.first)
-                val label = if (el.second.isNotBlank()) unquote(el.second).take(MAX_LABEL_CHARS) else ""
-                MobileCommand.ElementPoint(el.first, label)
+                MobileCommand.ElementPoint(el.first, optionalLabel(el.second))
             } else {
                 val m = TWO_INTS_AND_REST.matchEntire(rest)
                     ?: throw IllegalArgumentException("point expects X Y [\"label\"] or #N [\"label\"]")
-                val x = clampX(parseNumberToInt(m.groupValues[1]))
-                val y = clampY(parseNumberToInt(m.groupValues[2]))
-                val label = m.groupValues[3].trim().let { if (it.isNotEmpty()) unquote(it).take(MAX_LABEL_CHARS) else "" }
-                MobileCommand.PointAt(x, y, label)
+                val x = mapX(parseNumberToInt(m.groupValues[1]))
+                val y = mapY(parseNumberToInt(m.groupValues[2]))
+                MobileCommand.PointAt(x, y, optionalLabel(m.groupValues[3]))
             }
         }
         "circle" -> {
-            val nums = parseInts(rest, 2, maxCount = 3)
-            val radius = if (nums.size >= 3) nums[2].coerceIn(16, 400) else 64
-            MobileCommand.Circle(clampX(nums[0]), clampY(nums[1]), radius)
+            val el = parseElementPrefix(rest)
+            if (el != null) {
+                requireValidElement(el.first)
+                MobileCommand.ElementCircle(el.first, optionalLabel(el.second))
+            } else {
+                val m3 = THREE_INTS_AND_REST.matchEntire(rest)
+                if (m3 != null) {
+                    val x = mapX(parseNumberToInt(m3.groupValues[1]))
+                    val y = mapY(parseNumberToInt(m3.groupValues[2]))
+                    val radius = mapRadius(parseNumberToInt(m3.groupValues[3]))
+                    MobileCommand.Circle(x, y, radius, optionalLabel(m3.groupValues[4]))
+                } else {
+                    val m2 = TWO_INTS_AND_REST.matchEntire(rest)
+                        ?: throw IllegalArgumentException("circle expects X Y [R] [\"label\"] or #N [\"label\"]")
+                    val x = mapX(parseNumberToInt(m2.groupValues[1]))
+                    val y = mapY(parseNumberToInt(m2.groupValues[2]))
+                    MobileCommand.Circle(x, y, 64, optionalLabel(m2.groupValues[3]))
+                }
+            }
         }
         "highlight" -> {
-            val nums = parseInts(rest, 4)
-            val safeMaxW = maxWidth.coerceAtLeast(1)
-            val safeMaxH = maxHeight.coerceAtLeast(1)
-            MobileCommand.Highlight(
-                clampX(nums[0]),
-                clampY(nums[1]),
-                nums[2].coerceIn(10.coerceAtMost(safeMaxW), safeMaxW),
-                nums[3].coerceIn(10.coerceAtMost(safeMaxH), safeMaxH)
-            )
+            val el = parseElementPrefix(rest)
+            if (el != null) {
+                requireValidElement(el.first)
+                MobileCommand.ElementHighlight(el.first, optionalLabel(el.second))
+            } else {
+                val m = FOUR_INTS_AND_REST.matchEntire(rest)
+                    ?: throw IllegalArgumentException("highlight expects X Y W H [\"label\"] or #N [\"label\"]")
+                MobileCommand.Highlight(
+                    mapX(parseNumberToInt(m.groupValues[1])),
+                    mapY(parseNumberToInt(m.groupValues[2])),
+                    mapW(parseNumberToInt(m.groupValues[3])),
+                    mapH(parseNumberToInt(m.groupValues[4])),
+                    optionalLabel(m.groupValues[5])
+                )
+            }
+        }
+        "box" -> {
+            val el = parseElementPrefix(rest)
+            if (el != null) {
+                requireValidElement(el.first)
+                MobileCommand.ElementBox(el.first, optionalLabel(el.second))
+            } else {
+                val m = FOUR_INTS_AND_REST.matchEntire(rest)
+                    ?: throw IllegalArgumentException("box expects X Y W H [\"label\"] or #N [\"label\"]")
+                MobileCommand.Highlight(
+                    mapX(parseNumberToInt(m.groupValues[1])),
+                    mapY(parseNumberToInt(m.groupValues[2])),
+                    mapW(parseNumberToInt(m.groupValues[3])),
+                    mapH(parseNumberToInt(m.groupValues[4])),
+                    optionalLabel(m.groupValues[5])
+                )
+            }
+        }
+        "step" -> {
+            val elMatch = STEP_ELEMENT.matchEntire(rest)
+            if (elMatch != null) {
+                val stepNum = parseStepNumber(elMatch.groupValues[1])
+                val id = elMatch.groupValues[2].toInt()
+                requireValidElement(id)
+                MobileCommand.ElementStepBadge(stepNum, id, optionalLabel(elMatch.groupValues[3]))
+            } else {
+                val coordMatch = STEP_COORDS.matchEntire(rest)
+                    ?: throw IllegalArgumentException("step expects K #N [\"label\"] or K X Y [\"label\"]")
+                val stepNum = parseStepNumber(coordMatch.groupValues[1])
+                val x = mapX(parseNumberToInt(coordMatch.groupValues[2]))
+                val y = mapY(parseNumberToInt(coordMatch.groupValues[3]))
+                MobileCommand.StepBadge(stepNum, x, y, optionalLabel(coordMatch.groupValues[4]))
+            }
         }
         "arrow" -> {
             val nums = parseInts(rest, 4)
-            MobileCommand.Arrow(clampX(nums[0]), clampY(nums[1]), clampX(nums[2]), clampY(nums[3]))
+            MobileCommand.Arrow(mapX(nums[0]), mapY(nums[1]), mapX(nums[2]), mapY(nums[3]))
         }
         "clear" -> MobileCommand.ClearOverlay
+        "note" -> {
+            val text = unquote(rest).trim().take(MAX_NOTE_CHARS)
+            require(text.isNotEmpty()) { "note requires text" }
+            MobileCommand.Note(text)
+        }
+        "answer" -> {
+            val text = unquote(rest).trim().take(MAX_ANSWER_CHARS)
+            require(text.isNotEmpty()) { "answer requires text" }
+            MobileCommand.Answer(text)
+        }
         "say" -> MobileCommand.Say(unquote(rest).take(MAX_SAY_CHARS))
         "done" -> MobileCommand.Done(unquote(rest).ifBlank { "Done" }.take(MAX_SAY_CHARS))
         else -> throw IllegalArgumentException("Unsupported verb: $verb")
+    }
+
+    private fun optionalLabel(raw: String): String {
+        val trimmed = raw.trim()
+        return if (trimmed.isNotEmpty()) unquote(trimmed).take(MAX_LABEL_CHARS) else ""
+    }
+
+    private fun parseStepNumber(token: String): Int {
+        val k = token.toIntOrNull() ?: throw IllegalArgumentException("Invalid step number '$token'")
+        require(k in 1..MAX_STEP_NUMBER) { "Step number $k out of range 1..$MAX_STEP_NUMBER" }
+        return k
     }
 
     private fun requireValidElement(id: Int) {
@@ -228,6 +346,93 @@ class StreamingLineParser(
 
     private fun clampX(x: Int): Int = x.coerceIn(0, maxWidth.coerceAtLeast(0))
     private fun clampY(y: Int): Int = y.coerceIn(0, maxHeight.coerceAtLeast(0))
+
+    private fun mapX(v: Int): Int {
+        val screenW = maxWidth.coerceAtLeast(0)
+        if (screenW == 0) return 0
+        return when (coordinateSpace) {
+            CoordinateSpace.NORM1000 -> {
+                val clamped = v.coerceIn(0, 1000)
+                ((clamped / 1000.0) * screenW).roundToInt().coerceIn(0, screenW)
+            }
+            CoordinateSpace.PIXELS -> {
+                if (imageWidth > 0 && imageWidth != screenW) {
+                    (v * screenW.toDouble() / imageWidth.toDouble()).roundToInt().coerceIn(0, screenW)
+                } else {
+                    clampX(v)
+                }
+            }
+        }
+    }
+
+    private fun mapY(v: Int): Int {
+        val screenH = maxHeight.coerceAtLeast(0)
+        if (screenH == 0) return 0
+        return when (coordinateSpace) {
+            CoordinateSpace.NORM1000 -> {
+                val clamped = v.coerceIn(0, 1000)
+                ((clamped / 1000.0) * screenH).roundToInt().coerceIn(0, screenH)
+            }
+            CoordinateSpace.PIXELS -> {
+                if (imageHeight > 0 && imageHeight != screenH) {
+                    (v * screenH.toDouble() / imageHeight.toDouble()).roundToInt().coerceIn(0, screenH)
+                } else {
+                    clampY(v)
+                }
+            }
+        }
+    }
+
+    private fun mapW(v: Int): Int {
+        val safeMaxW = maxWidth.coerceAtLeast(1)
+        val minW = 10.coerceAtMost(safeMaxW)
+        val scaled = when (coordinateSpace) {
+            CoordinateSpace.NORM1000 -> ((v.coerceIn(0, 1000) / 1000.0) * safeMaxW).roundToInt()
+            CoordinateSpace.PIXELS -> {
+                if (imageWidth > 0 && imageWidth != maxWidth && maxWidth > 0) {
+                    (v * safeMaxW.toDouble() / imageWidth.toDouble()).roundToInt()
+                } else {
+                    v
+                }
+            }
+        }
+        return scaled.coerceIn(minW, safeMaxW)
+    }
+
+    private fun mapH(v: Int): Int {
+        val safeMaxH = maxHeight.coerceAtLeast(1)
+        val minH = 10.coerceAtMost(safeMaxH)
+        val scaled = when (coordinateSpace) {
+            CoordinateSpace.NORM1000 -> ((v.coerceIn(0, 1000) / 1000.0) * safeMaxH).roundToInt()
+            CoordinateSpace.PIXELS -> {
+                if (imageHeight > 0 && imageHeight != maxHeight && maxHeight > 0) {
+                    (v * safeMaxH.toDouble() / imageHeight.toDouble()).roundToInt()
+                } else {
+                    v
+                }
+            }
+        }
+        return scaled.coerceIn(minH, safeMaxH)
+    }
+
+    private fun mapRadius(v: Int): Int {
+        val screenW = maxWidth.coerceAtLeast(1)
+        val screenH = maxHeight.coerceAtLeast(1)
+        val scaled = when (coordinateSpace) {
+            CoordinateSpace.NORM1000 -> {
+                ((v.coerceIn(0, 1000) / 1000.0) * ((screenW + screenH) / 2.0)).roundToInt()
+            }
+            CoordinateSpace.PIXELS -> {
+                if (imageWidth > 0 && imageHeight > 0 && (imageWidth != maxWidth || imageHeight != maxHeight) && maxWidth > 0 && maxHeight > 0) {
+                    val scale = (screenW.toDouble() / imageWidth.toDouble() + screenH.toDouble() / imageHeight.toDouble()) / 2.0
+                    (v * scale).roundToInt()
+                } else {
+                    v
+                }
+            }
+        }
+        return scaled.coerceIn(16, 400)
+    }
 
     private fun parseElementPrefix(rest: String): Pair<Int, String>? {
         val m = ELEMENT_PREFIX.matchEntire(rest.trim()) ?: return null
@@ -274,6 +479,9 @@ class StreamingLineParser(
         const val MAX_OPEN_CHARS = 200
         const val MAX_LABEL_CHARS = 120
         const val MAX_SAY_CHARS = 400
+        const val MAX_NOTE_CHARS = 500
+        const val MAX_ANSWER_CHARS = 4_000
+        const val MAX_STEP_NUMBER = 99
         const val MAX_ELEMENT_ID = 100_000
 
         private val WHITESPACE = Regex("\\s+")
@@ -282,7 +490,12 @@ class StreamingLineParser(
         private val FUNCTION_STYLE = Regex("^([a-zA-Z_]+)\\((.*)\\)$")
         private val ELEMENT_PREFIX = Regex("^#(\\d{1,6})(?:[,\\s]+(.*))?$", RegexOption.DOT_MATCHES_ALL)
         private val NUM_TOKEN = Regex("-?\\d+(?:\\.\\d+)*")
-        private val TWO_INTS_AND_REST = Regex("^(-?\\d+(?:\\.\\d+)?)[,\\s]+(-?\\d+(?:\\.\\d+)?)(?:[,\\s]+(.*))?$", RegexOption.DOT_MATCHES_ALL)
+        private val NUM_EXACT = Regex("^-?\\d+(?:\\.\\d+)*$")
+        private val TWO_INTS_AND_REST = Regex("^(-?\\d+(?:\\.\\d+)*)[,\\s]+(-?\\d+(?:\\.\\d+)*)(?:[,\\s]+(.*))?$", RegexOption.DOT_MATCHES_ALL)
+        private val THREE_INTS_AND_REST = Regex("^(-?\\d+(?:\\.\\d+)*)[,\\s]+(-?\\d+(?:\\.\\d+)*)[,\\s]+(-?\\d+(?:\\.\\d+)*)(?:[,\\s]+(.*))?$", RegexOption.DOT_MATCHES_ALL)
+        private val FOUR_INTS_AND_REST = Regex("^(-?\\d+(?:\\.\\d+)*)[,\\s]+(-?\\d+(?:\\.\\d+)*)[,\\s]+(-?\\d+(?:\\.\\d+)*)[,\\s]+(-?\\d+(?:\\.\\d+)*)(?:[,\\s]+(.*))?$", RegexOption.DOT_MATCHES_ALL)
+        private val STEP_ELEMENT = Regex("^(\\d{1,3})[,\\s]+#(\\d{1,6})(?:[,\\s]+(.*))?$", RegexOption.DOT_MATCHES_ALL)
+        private val STEP_COORDS = Regex("^(\\d{1,3})[,\\s]+(-?\\d+(?:\\.\\d+)*)[,\\s]+(-?\\d+(?:\\.\\d+)*)(?:[,\\s]+(.*))?$", RegexOption.DOT_MATCHES_ALL)
 
         private val ZERO_ARG_VERBS = setOf(
             "back", "home", "recents", "notifications", "quick_settings", "enter", "clear"
@@ -322,8 +535,8 @@ class StreamingLineParser(
             "swipe", "scroll", "type",
             "back", "home", "recents", "notifications", "quick_settings", "enter",
             "open", "wait",
-            "point", "circle", "highlight", "arrow", "clear",
-            "say", "done"
+            "point", "circle", "highlight", "box", "step", "arrow", "clear",
+            "note", "answer", "say", "done"
         )
 
         fun cleanLine(raw: String): String {
@@ -371,11 +584,21 @@ class StreamingLineParser(
             return s
         }
 
-        fun forElements(elements: List<UiElement>, width: Int, height: Int): StreamingLineParser =
+        fun forElements(
+            elements: List<UiElement>,
+            width: Int,
+            height: Int,
+            coordinateSpace: CoordinateSpace = CoordinateSpace.PIXELS,
+            imageWidth: Int = width,
+            imageHeight: Int = height
+        ): StreamingLineParser =
             StreamingLineParser(
                 validElementIds = elements.map { it.id }.toSet(),
                 maxWidth = width.coerceAtLeast(1),
-                maxHeight = height.coerceAtLeast(1)
+                maxHeight = height.coerceAtLeast(1),
+                coordinateSpace = coordinateSpace,
+                imageWidth = imageWidth.coerceAtLeast(1),
+                imageHeight = imageHeight.coerceAtLeast(1)
             )
     }
 }

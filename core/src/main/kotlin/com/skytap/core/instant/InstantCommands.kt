@@ -30,7 +30,7 @@ class InstantCommands(
         if (text.isNotEmpty()) {
             val lower = text.lowercase()
 
-            // 1. Repeat last scroll ("again", "a little more") within 15 seconds
+            // 1. Repeat last scroll ("again", "keep scrolling", "another page", "a little more") within 15 seconds
             if (REPEAT_AGAIN.matches(lower)) {
                 val dir = lastScrollDirection ?: return null
                 val now = clockMs()
@@ -38,6 +38,17 @@ class InstantCommands(
                 if (elapsed in 0L..REPEAT_WINDOW_MS) {
                     lastScrollAtMs = now
                     return listOf(MobileCommand.Scroll(dir, lastScrollAmount))
+                }
+                return null
+            }
+            if (REPEAT_ANOTHER_PAGE.matches(lower)) {
+                val dir = lastScrollDirection ?: return null
+                val now = clockMs()
+                val elapsed = now - lastScrollAtMs
+                if (elapsed in 0L..REPEAT_WINDOW_MS) {
+                    lastScrollAmount = 0.85f
+                    lastScrollAtMs = now
+                    return listOf(MobileCommand.Scroll(dir, 0.85f))
                 }
                 return null
             }
@@ -60,9 +71,18 @@ class InstantCommands(
                 NAV_RECENTS.matches(lower) -> return listOf(MobileCommand.Nav(MobileNavAction.RECENTS))
                 NAV_NOTIFICATIONS.matches(lower) -> return listOf(MobileCommand.Nav(MobileNavAction.NOTIFICATIONS))
                 NAV_QUICK_SETTINGS.matches(lower) -> return listOf(MobileCommand.Nav(MobileNavAction.QUICK_SETTINGS))
+                NAV_ENTER.matches(lower) -> return listOf(MobileCommand.Nav(MobileNavAction.ENTER))
             }
 
-            // 3. Scroll / swipe commands
+            // 3. Page scroll ("page down" / "page up") & Scroll / swipe commands
+            PAGE_SCROLL_REGEX.matchEntire(lower)?.let { m ->
+                val dir = if (m.groupValues[1] == "up") ScrollDirection.UP else ScrollDirection.DOWN
+                lastScrollDirection = dir
+                lastScrollAmount = 0.85f
+                lastScrollAtMs = clockMs()
+                return listOf(MobileCommand.Scroll(dir, 0.85f))
+            }
+
             SCROLL_REGEX.matchEntire(lower)?.let { m ->
                 val dir = when (m.groupValues[1]) {
                     "up" -> ScrollDirection.UP
@@ -95,7 +115,7 @@ class InstantCommands(
                 if (FULL_URL.matches(target)) {
                     return listOf(MobileCommand.OpenTarget(target))
                 }
-                if (BARE_DOMAIN.matches(target)) {
+                if (!looksLikeAndroidPackageId(target) && BARE_DOMAIN.matches(target)) {
                     return listOf(MobileCommand.OpenTarget("https://$target"))
                 }
                 // Multi-step or conversational phrases ("open WhatsApp and message Mom",
@@ -127,6 +147,18 @@ class InstantCommands(
         return null
     }
 
+    private fun looksLikeAndroidPackageId(target: String): Boolean {
+        if (target.contains('/')) return false
+        val lower = target.lowercase()
+        val segments = lower.split('.')
+        if (segments.size < 3) return false
+        val first = segments.first()
+        if (first !in PACKAGE_ID_PREFIXES) return false
+        if (first in STRICT_REVERSE_DNS_PREFIXES) return true
+        val last = segments.last()
+        return last == "app" || last !in WEB_SUBDOMAIN_SAFE_TLDS
+    }
+
     private fun isSingleQuotedLiteral(s: String): Boolean {
         if (s.length < 2) return false
         val quote = s.first()
@@ -148,11 +180,12 @@ class InstantCommands(
         const val REPEAT_WINDOW_MS = 15_000L
 
         private val POLITE_PREFIX = Regex(
-            "^(?:hey\\s+skytap[,\\s]+|skytap[,\\s]+|please\\s+|can\\s+you\\s+|could\\s+you\\s+)+",
+            "^(?:(?:hey|ok|okay)\\s+(?:skytap|freefall)[,\\s]+|(?:skytap|freefall)[,\\s]+|please\\s+|can\\s+you\\s+|could\\s+you\\s+)+",
             RegexOption.IGNORE_CASE
         )
         private val PLEASE_SUFFIX = Regex("(?:,\\s*|\\s+)please[.!?]*$", RegexOption.IGNORE_CASE)
-        private val REPEAT_AGAIN = Regex("^(?:again|one\\s+more|repeat|more)$")
+        private val REPEAT_AGAIN = Regex("^(?:again|one\\s+more|repeat|more|keep\\s+scrolling|keep\\s+going|once\\s+more)$")
+        private val REPEAT_ANOTHER_PAGE = Regex("^(?:another\\s+page|one\\s+more\\s+page)$")
         private val REPEAT_LITTLE_MORE = Regex("^(?:a\\s+little\\s+more|a\\s+bit\\s+more|slightly\\s+more)$")
 
         private val NAV_BACK = Regex("^(?:go\\s+)?back$")
@@ -160,6 +193,9 @@ class InstantCommands(
         private val NAV_RECENTS = Regex("^(?:show\\s+|open\\s+)?(?:recent\\s+apps?|recents|app\\s+switcher)$")
         private val NAV_NOTIFICATIONS = Regex("^(?:open\\s+|show\\s+|pull\\s+down\\s+)?(?:the\\s+)?notifications?(?:\\s+shade)?$")
         private val NAV_QUICK_SETTINGS = Regex("^(?:open\\s+|show\\s+)?(?:the\\s+)?quick\\s+settings$")
+        private val NAV_ENTER = Regex("^(?:press|hit)\\s+(?:enter|return)$")
+
+        private val PAGE_SCROLL_REGEX = Regex("^page\\s+(up|down)$")
 
         private val SCROLL_REGEX = Regex(
             "^(?:scroll|swipe)\\s+(up|down|left|right)(?:\\s+(a\\s+(?:little\\s+)?bit|a\\s+little|a\\s+lot|half\\s+a\\s+page|a\\s+page|a\\s+screen))?(?:\\s+([1-9])\\s*(times?|pages?|screens?)?)?$"
@@ -185,12 +221,15 @@ class InstantCommands(
             "photo", "image", "video", "menu", "button", "dialog", "window", "screen",
             "folder", "document", "item", "result", "post", "chat", "thread"
         )
+        private val PACKAGE_ID_PREFIXES = setOf("com", "org", "net", "io", "me", "in", "uk")
+        private val STRICT_REVERSE_DNS_PREFIXES = setOf("com", "org", "net", "io")
+        private val WEB_SUBDOMAIN_SAFE_TLDS = setOf("com", "org", "net", "co", "gov", "edu")
         private val FULL_URL = Regex(
             "^https?://[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?(?::\\d{1,5})?(?:[/?#]\\S*)?$",
             RegexOption.IGNORE_CASE
         )
         private val BARE_DOMAIN = Regex(
-            "^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?\\.)+(?:com|org|net|io|ai|dev|app|in|co|uk|gov|edu)(?:/\\S*)?$",
+            "^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?\\.)+(?:com|org|net|io|ai|dev|app|in|co|uk|gov|edu|me|xyz|co\\.in|tv|gg|fr|de|jp|ca|au|shop|so|to)(?:/\\S*)?$",
             RegexOption.IGNORE_CASE
         )
     }

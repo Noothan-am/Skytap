@@ -98,6 +98,13 @@ internal object SafetyNormalizer {
         return ARABIC_DIACRITICS.replace(sb.toString(), "")
     }
 
+    fun normalizeNative(input: String): String {
+        if (input.isEmpty()) return input
+        val stripped = stripInvisible(input)
+        val nfkc = Normalizer.normalize(stripped, Normalizer.Form.NFKC)
+        return ARABIC_DIACRITICS.replace(nfkc, "").lowercase(Locale.ROOT).trim()
+    }
+
     fun normalizePlain(input: String): String =
         foldHomoglyphs(input).lowercase(Locale.ROOT).trim()
 
@@ -109,22 +116,31 @@ internal object SafetyNormalizer {
     }
 
     /**
-     * Builds a normalized search string containing both the folded original tokens
-     * (preserving mixed-case words like "PaY") and identifier-split tokens (so
-     * `btn_pay_now` and `payButton` match word-boundary rules).
+     * Builds a normalized search string containing native-script tokens (so genuine
+     * Cyrillic/Greek/Devanagari/CJK words match their native rules), homoglyph-folded
+     * tokens (catching mixed-script spoofs like Cyrillic "Pаy"), and identifier-split
+     * tokens (so `btn_pay_now` and `payButton` match word-boundary rules).
      */
     fun buildSearchText(names: Collection<String>): String {
         if (names.isEmpty()) return ""
-        val parts = ArrayList<String>(names.size * 2)
+        val parts = ArrayList<String>(names.size * 3)
         for (raw in names) {
             if (raw.isBlank()) continue
+            val nativeLower = normalizeNative(raw)
+            if (nativeLower.isNotEmpty()) {
+                parts.add(nativeLower)
+            }
+            val nativeSplit = splitIdentifier(nativeLower).lowercase(Locale.ROOT).trim()
+            if (nativeSplit.isNotEmpty() && nativeSplit != nativeLower) {
+                parts.add(nativeSplit)
+            }
             val folded = foldHomoglyphs(raw)
             val unsplit = folded.lowercase(Locale.ROOT).trim()
-            if (unsplit.isNotEmpty()) {
+            if (unsplit.isNotEmpty() && unsplit != nativeLower && unsplit != nativeSplit) {
                 parts.add(unsplit)
             }
             val split = splitIdentifier(folded).lowercase(Locale.ROOT).trim()
-            if (split.isNotEmpty() && split != unsplit) {
+            if (split.isNotEmpty() && split != unsplit && split != nativeLower && split != nativeSplit) {
                 parts.add(split)
             }
         }
@@ -174,9 +190,22 @@ object Redactor {
             "mot\\s+de\\s+passe|code\\s+pin|code\\s+de\\s+v[ée]rification|code\\s+de\\s+s[ée]curit[ée]|" +
             "contrase[ñn]a|clave|c[óo]digo\\s+de\\s+verificaci[óo]n|c[óo]digo\\s+de\\s+seguridad|" +
             "passwort|kennwort|best[äa]tigungscode|sicherheitscode|" +
+            // Portuguese
+            "senha|senhas|c[óo]digo\\s+de\\s+verifica[çc][ãa]o|c[óo]digo\\s+de\\s+seguran[çc]a|" +
+            // Russian
+            "парол[ьяеюи]|паролей|паролем|код\\s+подтверждения|код\\s+безопасности|" +
+            // Arabic
             "كلمة\\s+المرور|كلمة\\s+السر|رمز\\s+التحقق|رمز\\s+الأمان" +
         ")(?![\\p{L}\\p{N}])",
         RegexOption.IGNORE_CASE
+    )
+
+    // Non-space-delimited scripts (Devanagari / Chinese / Japanese / Korean)
+    private val PASSWORD_HINT_SUBSTRING_REGEX = Regex(
+        "पासवर्ड|ओटीपी|पिन|" +
+            "密码|密碼|验证码|驗證碼|安全码|" +
+            "パスワード|暗証番号|認証コード|" +
+            "비밀번호|인증번호|인증\\s*코드"
     )
 
     private val CARD_HINT_REGEX = Regex(
@@ -184,14 +213,71 @@ object Redactor {
             "card\\s+number|credit\\s+card|debit\\s+card|expiry|expiration|iban|routing|" +
             "num[ée]ro\\s+de\\s+carte|carte\\s+bancaire|carte\\s+de\\s+cr[ée]dit|" +
             "n[úu]mero\\s+de\\s+tarjeta|tarjeta\\s+de\\s+cr[ée]dito|" +
-            "kartennummer|kreditkarte|رقم\\s+البطاقة" +
+            "kartennummer|kreditkarte|" +
+            // Portuguese
+            "n[úu]mero\\s+do\\s+cart[ãa]o|cart[ãa]o\\s+de\\s+cr[ée]dito|cart[ãa]o\\s+de\\s+d[ée]bito|" +
+            // Russian
+            "номер\\s+карты|банковская\\s+карта|кредитная\\s+карта|" +
+            // Arabic
+            "رقم\\s+البطاقة" +
         ")(?![\\p{L}\\p{N}])",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val CARD_HINT_SUBSTRING_REGEX = Regex(
+        "कार्ड\\s*नंबर|क्रेडिट\\s*कार्ड|डेबिट\\s*कार्ड|" +
+            "卡号|卡號|信用卡|借记卡|" +
+            "カード番号|クレジットカード|" +
+            "카드\\s*번호|신용카드"
+    )
+
+    // Detects prompts asking the user to enter/share a credential (mirror of Freefall draw.py:120-133)
+    private val ASKS_SECRET_EN_REGEX = Regex(
+        "\\b(?:enter|type|give|send|share|tell|provide|paste|input|write|re-?enter|confirm|submit|say|read\\s+out|" +
+            "supply|reveal|what(?:'s|\\s+is))\\b[^.\\n]{0,40}?\\b(?:" +
+            "password|passcode|passphrase|pin|otp|cvv|cvc|" +
+            "seed\\s+phrase|recovery\\s+(?:phrase|key|code)|api\\s+key|secret\\s+key|private\\s+key|" +
+            "(?:verification|security|one[\\s-]+time|2fa|login|sms|authentication)\\s+code" +
+        ")s?\\b",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val ASKS_SECRET_I18N_REGEX = Regex(
+        "(?:digite|informe|envie|insira)[^.\\n]{0,30}(?:senha|c[óo]digo\\s+de\\s+verifica[çc][ãa]o|pin|otp)|" +
+            "(?:введите|укажите|отправьте|сообщите)[^.\\n]{0,30}(?:парол[ья]|код\\s+подтверждения|пин|cvv)|" +
+            "(?:अपना|कृपया)?[^.\\n]{0,20}(?:पासवर्ड|ओटीपी|पिन)[^.\\n]{0,20}(?:दर्ज|डालें|लिखें|बताएं|भेजें)|" +
+            "(?:请输入|输入|提供|发送)[^.\\n]{0,16}(?:密码|密碼|验证码|驗證碼|安全码)|" +
+            "(?:パスワード|暗証番号|認証コード)[^.\\n]{0,12}(?:入力|送信|教えて)|" +
+            "(?:비밀번호|인증번호|인증\\s*코드)[^.\\n]{0,12}(?:입력|알려|보내)",
         RegexOption.IGNORE_CASE
     )
 
     internal fun hasPasswordHint(names: Collection<String>): Boolean {
         val searchText = SafetyNormalizer.buildSearchText(names)
-        return searchText.isNotEmpty() && PASSWORD_HINT_REGEX.containsMatchIn(searchText)
+        return searchText.isNotEmpty() &&
+            (PASSWORD_HINT_REGEX.containsMatchIn(searchText) || PASSWORD_HINT_SUBSTRING_REGEX.containsMatchIn(searchText))
+    }
+
+    /**
+     * Detects text that asks the user to enter, share, or read out a credential
+     * (password, PIN, OTP, CVV, seed phrase, API key, etc.) so injected screen
+     * content cannot spoof a credential prompt in Answer/Say/PointAt overlays.
+     */
+    fun asksForSecret(text: String): Boolean {
+        if (text.isBlank()) return false
+        val folded = SafetyNormalizer.foldHomoglyphs(text)
+        if (ASKS_SECRET_EN_REGEX.containsMatchIn(folded)) return true
+        val native = SafetyNormalizer.normalizeNative(text)
+        return ASKS_SECRET_I18N_REGEX.containsMatchIn(native) || ASKS_SECRET_I18N_REGEX.containsMatchIn(folded)
+    }
+
+    /**
+     * Scrubs secrets, bearer tokens, and embedded payment card numbers from free-form
+     * text (such as Note or Answer summaries) before logging or display.
+     */
+    fun redactFreeText(text: String, knownKeys: Collection<String> = emptyList()): String {
+        val scrubbed = scrubError(text, knownKeys)
+        return EMBEDDED_CARD_PATTERN.replace(scrubbed, "[REDACTED_CARD]")
     }
 
     /**
@@ -206,9 +292,12 @@ object Redactor {
     fun classify(text: String, target: UiElement?): String {
         if (target?.isPassword == true) return "password"
         val hintText = if (target != null) SafetyNormalizer.buildSearchText(target.allNames()) else ""
-        if (hintText.isNotEmpty() && PASSWORD_HINT_REGEX.containsMatchIn(hintText)) return "password"
+        if (hintText.isNotEmpty() &&
+            (PASSWORD_HINT_REGEX.containsMatchIn(hintText) || PASSWORD_HINT_SUBSTRING_REGEX.containsMatchIn(hintText))
+        ) return "password"
         if (KNOWN_SECRET_PREFIXES.containsMatchIn(text) || BEARER_PATTERN.containsMatchIn(text)) return "secret"
-        if ((hintText.isNotEmpty() && CARD_HINT_REGEX.containsMatchIn(hintText)) ||
+        if ((hintText.isNotEmpty() &&
+                (CARD_HINT_REGEX.containsMatchIn(hintText) || CARD_HINT_SUBSTRING_REGEX.containsMatchIn(hintText))) ||
             EMBEDDED_CARD_PATTERN.containsMatchIn(text)
         ) return "card"
         if (OTP_PATTERN.matches(text.trim())) return "code"

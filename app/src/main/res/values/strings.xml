@@ -3,11 +3,108 @@
     <string name="app_name">SkyTap</string>
     <string name="accessibility_service_label">SkyTap Screen &amp; Touch Agent</string>
     <string name="accessibility_service_description">Lets SkyTap read visible UI labels (never password fields) and tap, swipe, scroll, or type on your behalf when you ask. Press Volume Up + Down together or tap Stop anytime to halt immediately.</string>
+
+    <!-- Floating overlay controls & command sheet -->
     <string name="overlay_stop_pill">■ STOP</string>
+    <string name="overlay_stop_short">Stop</string>
+    <string name="overlay_command_hint">Ask SkyTap or type a command…</string>
+    <string name="overlay_send">Send</string>
+    <string name="overlay_mic">Speak</string>
+    <string name="overlay_open_app">Open App</string>
+    <string name="overlay_close">Close</string>
+    <string name="overlay_listening">Listening…</string>
+    <string name="overlay_step_counter">Step %1$d</string>
+    <string name="overlay_vision_enable">Enable Screen Vision</string>
+    <string name="overlay_vision_active">Vision On</string>
+    <string name="overlay_vision_off">Vision Off</string>
+    <string name="overlay_accessibility_on">Accessibility On</string>
+    <string name="overlay_accessibility_off">Accessibility Off</string>
+    <string name="overlay_clear_guide">Clear Guide ✕</string>
+    <string name="overlay_mode_dry_run">Dry-run</string>
+    <string name="overlay_mode_assist">Assist</string>
+    <string name="overlay_mode_touch">Touch</string>
+    <string name="overlay_mode_guide">Guide</string>
+    <string name="overlay_channel_name">SkyTap Floating Companion</string>
+    <string name="overlay_badge_letter">S</string>
+    <string name="overlay_stop_symbol">■</string>
+    <string name="overlay_close_symbol">✕</string>
+    <string name="overlay_orb_content_desc">SkyTap companion orb. Tap to speak, double-tap or hold for commands.</string>
+    <string name="overlay_quoted_transcript">“%1$s”</string>
+    <string name="overlay_step_status">Step %1$d · %2$s</string>
+    <string name="overlay_vision_chip_short">Vision ↗</string>
+    <string name="overlay_touch_opt_in_required">Enable Touch Mode in SkyTap Settings first</string>
+    <string name="overlay_state_thinking">Thinking…</string>
+    <string name="overlay_state_acting">Acting…</string>
+    <string name="overlay_state_guiding">Guiding…</string>
+    <string name="overlay_state_ready">Ready</string>
+    <string name="overlay_state_paused">Paused</string>
+    <string name="overlay_state_done">Done</string>
+    <string name="overlay_state_error">Error</string>
+    <string name="overlay_mic_listening">Stop mic</string>
+    <string name="overlay_orb_symbol_idle">✦</string>
+    <string name="overlay_orb_symbol_listening">🎙</string>
+    <string name="overlay_orb_symbol_thinking">⋯</string>
+    <string name="overlay_orb_symbol_acting">⚡</string>
+    <string name="overlay_orb_symbol_confirming">!</string>
+    <string name="overlay_orb_symbol_guiding">◎</string>
+    <string name="overlay_orb_symbol_paused">❚❚</string>
+    <string name="overlay_orb_symbol_error">✕</string>
+    <string name="overlay_orb_symbol_done">✓</string>
+
+    <!-- Floating Answer Card -->
+    <string name="answer_card_title">SkyTap</string>
+    <string name="answer_card_copy">Copy</string>
+    <string name="answer_card_copied">Copied</string>
+    <string name="answer_card_insert">Insert</string>
+    <string name="answer_card_dismiss">Dismiss</string>
+
+    <!-- Confirmation pill -->
     <string name="confirm_security_title">Security Confirmation Required</string>
     <string name="confirm_action_title">Confirm Action</string>
     <string name="confirm_cancel">Cancel</string>
     <string name="confirm_now">Confirm Now</string>
+    <string name="confirm_settling">Wait…</string>
     <string name="confirm_auto_cancel_countdown">Auto-cancels in %1$ds (no answer = cancel)</string>
-</resources>
 
+    <!-- Quick Settings tile -->
+    <string name="qs_tile_label">SkyTap</string>
+    <string name="qs_tile_subtitle_active">Companion active</string>
+    <string name="qs_tile_subtitle_inactive">Tap to show orb</string>
+
+    <!-- Foreground notifications -->
+    <string name="notif_companion_title">SkyTap Companion Active</string>
+    <string name="notif_companion_text">Tap the floating orb to speak • Volume Up+Down stops immediately</string>
+    <string name="notif_action_talk">Talk</string>
+    <string name="notif_action_stop">Stop</string>
+    <string name="notif_capture_title">SkyTap Screen Vision Active</string>
+    <string name="notif_capture_text">Password fields &amp; vaults are automatically blacked out</string>
+
+    <!-- Settings & diagnostics labels -->
+    <string name="settings_theme_title">Appearance</string>
+    <string name="settings_theme_system">System</string>
+    <string name="settings_theme_light">Light</string>
+    <string name="settings_theme_dark">Dark</string>
+    <string name="settings_voice_rate">Speech rate</string>
+    <string name="settings_voice_picker">On-device voice</string>
+    <string name="settings_voice_default">System default</string>
+    <string name="settings_voice_test">Play test reply</string>
+    <string name="settings_auto_listen_ask">Auto-listen after SkyTap asks a question</string>
+    <string name="settings_animation_speed">Companion animation speed</string>
+    <string name="settings_speed_slow">Slow</string>
+    <string name="settings_speed_normal">Normal</string>
+    <string name="settings_speed_fast">Fast</string>
+    <string name="settings_pace_title">Execution pace</string>
+    <string name="settings_pace_careful">Careful</string>
+    <string name="settings_pace_normal">Normal</string>
+    <string name="settings_pace_fast">Fast</string>
+    <string name="settings_orb_size">Orb size</string>
+    <string name="settings_orb_compact">Compact</string>
+    <string name="settings_orb_normal">Normal</string>
+    <string name="settings_orb_large">Large</string>
+    <string name="settings_show_guide_drawings">Show Guide drawings</string>
+    <string name="settings_confirm_timeout">Confirmation countdown</string>
+    <string name="settings_rerun_onboarding">Run onboarding again</string>
+    <string name="settings_copy_diagnostics">Copy redacted diagnostic report</string>
+    <string name="settings_pick_app">Pick installed app</string>
+    <string name="settings_clear_app_lock">Clear lock</string>
+</resources>

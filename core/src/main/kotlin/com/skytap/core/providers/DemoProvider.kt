@@ -15,23 +15,43 @@ class DemoProvider(
     override val name: String = "demo:scripted"
 
     override fun streamCommands(request: PlannerRequest): Flow<String> = flow {
-        val goal = request.userGoal.lowercase()
+        val goal = request.userGoal.lowercase().trim()
         val elements = request.frame.elements
         val lines = when {
             request.mode == AgentMode.GUIDE -> {
-                val target = elements.firstOrNull { it.clickable || it.editable }
+                val interactive = elements.filter { it.clickable || it.editable }
+                val target = interactive.firstOrNull()
                 if (target != null) {
-                    listOf(
-                        "say \"Look at ${target.shortDescribe()} highlighted on your screen.\"",
-                        "point #${target.id} \"Tap here\"",
-                        "circle ${target.bounds.centerX} ${target.bounds.centerY} 68",
-                        "done \"Guided you to ${target.bestName().ifBlank { target.role }}.\""
-                    )
+                    val second = interactive.drop(1).firstOrNull()
+                    buildList {
+                        val answerBody = buildString {
+                            append("## Quick Guide\\n1. Tap **")
+                            append(target.bestName().ifBlank { target.role })
+                            append("** (highlighted as step 1).")
+                            if (second != null) {
+                                append("\\n2. Then continue with **")
+                                append(second.bestName().ifBlank { second.role })
+                                append("** (step 2).")
+                            }
+                            append("\\n\\n_Guide mode never taps or types for you._")
+                        }
+                        add("answer \"$answerBody\"")
+                        add("say \"Look at ${target.shortDescribe()} highlighted on your screen.\"")
+                        add("step 1 #${target.id} \"Tap here\"")
+                        add("point #${target.id} \"Tap here\"")
+                        if (second != null) {
+                            add("step 2 #${second.id} \"Next\"")
+                        }
+                        add("circle ${target.bounds.centerX} ${target.bounds.centerY} 68")
+                        add("done \"Guided you to ${target.bestName().ifBlank { target.role }}.\"")
+                    }
                 } else {
                     val cx = request.frame.width / 2
                     val cy = request.frame.height / 2
                     listOf(
+                        "answer \"## Quick Guide\\n1. Start near the center of the screen.\\n2. Follow the highlighted marker — Guide mode never taps for you.\"",
                         "say \"I'm pointing to the center of the screen in Guide mode.\"",
+                        "step 1 $cx $cy \"Start here\"",
                         "point $cx $cy \"Start here\"",
                         "circle $cx $cy 72",
                         "done \"Guide preview complete — nothing was tapped.\""
@@ -95,6 +115,30 @@ class DemoProvider(
                 }
             }
 
+            isQuestionGoal(goal) -> {
+                val app = request.frame.appLabel.ifBlank { request.frame.packageName.ifBlank { "this screen" } }
+                val firstTarget = elements.firstOrNull { it.clickable || it.editable }
+                buildList {
+                    val summaryText = buildString {
+                        append("## Offline Demo Answer\\n- Foreground app: **")
+                        append(app)
+                        append("**\\n- Detected interactive controls: ")
+                        append(elements.count { it.clickable || it.editable })
+                        if (firstTarget != null) {
+                            append("\\n- First control: **")
+                            append(firstTarget.bestName().ifBlank { firstTarget.role })
+                            append("**")
+                        }
+                        append("\\n\\nAdd a Gemini, OpenAI, Anthropic, OpenRouter, or Ollama model in Settings for live answers.")
+                    }
+                    add("answer \"$summaryText\"")
+                    if (firstTarget != null) {
+                        add("step 1 #${firstTarget.id} \"Look here\"")
+                    }
+                    add("done \"Answered your question in Offline Demo mode.\"")
+                }
+            }
+
             else -> {
                 val firstButton = elements.firstOrNull { it.clickable }
                 if (firstButton != null) {
@@ -118,5 +162,12 @@ class DemoProvider(
             if (lineDelayMs > 0) delay(lineDelayMs)
             emit("$line\n")
         }
+    }
+
+    companion object {
+        private val QUESTION_PREFIX = Regex("^(?:what|how|why|where|which|who|explain|describe|summarize|tell\\s+me)\\b")
+
+        private fun isQuestionGoal(lowerGoal: String): Boolean =
+            lowerGoal.endsWith("?") || QUESTION_PREFIX.containsMatchIn(lowerGoal)
     }
 }

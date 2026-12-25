@@ -44,8 +44,14 @@ class SafetyGate(
             return SafetyVerdict.Deny("Guide mode never taps, types, or opens apps")
         }
 
-        // Non-mutating commands (say, done, wait, drawings) pass immediately
+        // Non-mutating commands (say, answer, done, wait, drawings, notes):
+        // block spoofed credential prompts in overlay/reply text (defense against screen prompt injection).
         if (!command.isMutating) {
+            overlayDisplayText(command)?.let { text ->
+                if (Redactor.asksForSecret(text)) {
+                    return SafetyVerdict.Deny("Blocked spoofed credential prompt in overlay/reply text")
+                }
+            }
             return SafetyVerdict.Allow("non-mutating")
         }
 
@@ -89,8 +95,24 @@ class SafetyGate(
         return SafetyVerdict.Allow("ordinary mobile action")
     }
 
+    private fun overlayDisplayText(command: MobileCommand): String? = when (command) {
+        is MobileCommand.Answer -> command.text
+        is MobileCommand.Say -> command.text
+        is MobileCommand.PointAt -> command.label
+        is MobileCommand.ElementPoint -> command.label
+        is MobileCommand.Circle -> command.label
+        is MobileCommand.ElementCircle -> command.label
+        is MobileCommand.Highlight -> command.label
+        is MobileCommand.ElementHighlight -> command.label
+        is MobileCommand.ElementBox -> command.label
+        is MobileCommand.StepBadge -> command.label
+        is MobileCommand.ElementStepBadge -> command.label
+        else -> null
+    }?.takeIf { it.isNotBlank() }
+
     private fun resolveTargets(command: MobileCommand, frame: ScreenFrame): List<UiElement> = when (command) {
         is MobileCommand.ElementPress -> listOfNotNull(frame.elementById(command.elementId))
+        is MobileCommand.ElementDoubleTap -> listOfNotNull(frame.elementById(command.elementId))
         is MobileCommand.ElementLongPress -> listOfNotNull(frame.elementById(command.elementId))
         is MobileCommand.ElementType -> listOfNotNull(frame.elementById(command.elementId))
         is MobileCommand.ElementFocus -> listOfNotNull(frame.elementById(command.elementId))
@@ -143,6 +165,11 @@ class SafetyGate(
         if (targets.any { it.isPassword }) {
             return "Password or secure credential field"
         }
+        if (command is MobileCommand.ElementPress || command is MobileCommand.ElementDoubleTap || command is MobileCommand.ElementLongPress) {
+            if (targets.any { el -> frame.passwordBounds.any { it.contains(el.bounds.centerX, el.bounds.centerY) } }) {
+                return "Action lands inside a password field"
+            }
+        }
         if (command is MobileCommand.Tap || command is MobileCommand.DoubleTap || command is MobileCommand.LongPress) {
             val x = when (command) {
                 is MobileCommand.Tap -> command.x
@@ -172,13 +199,13 @@ class SafetyGate(
             val plainText = SafetyNormalizer.normalizePlain(names.joinToString(" "))
             if (isBackOutButton(plainText)) continue
             val searchText = SafetyNormalizer.buildSearchText(names)
-            if (ALWAYS_ASK_CREDENTIAL.containsMatchIn(searchText)) {
+            if (matchesCredential(searchText)) {
                 return "Login or credential control (${target.shortDescribe()})"
             }
-            if (ALWAYS_ASK_PAYMENT.containsMatchIn(searchText)) {
+            if (matchesPayment(searchText)) {
                 return "Payment, purchase, or financial transfer (${target.shortDescribe()})"
             }
-            if (ALWAYS_ASK_DESTRUCTIVE_SYS.containsMatchIn(searchText)) {
+            if (matchesDestructiveSys(searchText)) {
                 return "Destructive device/app action (${target.shortDescribe()})"
             }
         }
@@ -249,7 +276,7 @@ class SafetyGate(
             val plainText = SafetyNormalizer.normalizePlain(names.joinToString(" "))
             if (isBackOutButton(plainText)) continue
             val searchText = SafetyNormalizer.buildSearchText(names)
-            if (STANDARD_CONFIRM_WORDS.containsMatchIn(searchText)) {
+            if (matchesStandardConfirm(searchText)) {
                 return "Irreversible or external action (${target.shortDescribe()})"
             }
             if (target.inDialog && DIALOG_COMMIT_WORDS.containsMatchIn(searchText)) {
@@ -260,13 +287,29 @@ class SafetyGate(
         return null
     }
 
+    private fun matchesCredential(searchText: String): Boolean =
+        ALWAYS_ASK_CREDENTIAL.containsMatchIn(searchText) ||
+            ALWAYS_ASK_CREDENTIAL_SUBSTRING.containsMatchIn(searchText)
+
+    private fun matchesPayment(searchText: String): Boolean =
+        ALWAYS_ASK_PAYMENT.containsMatchIn(searchText) ||
+            ALWAYS_ASK_PAYMENT_SUBSTRING.containsMatchIn(searchText)
+
+    private fun matchesDestructiveSys(searchText: String): Boolean =
+        ALWAYS_ASK_DESTRUCTIVE_SYS.containsMatchIn(searchText) ||
+            ALWAYS_ASK_DESTRUCTIVE_SYS_SUBSTRING.containsMatchIn(searchText)
+
+    private fun matchesStandardConfirm(searchText: String): Boolean =
+        STANDARD_CONFIRM_WORDS.containsMatchIn(searchText) ||
+            STANDARD_CONFIRM_SUBSTRING.containsMatchIn(searchText)
+
     private fun hasAnyRiskWord(target: UiElement): Boolean {
         val searchText = SafetyNormalizer.buildSearchText(target.allNames())
         if (searchText.isEmpty()) return false
-        return ALWAYS_ASK_CREDENTIAL.containsMatchIn(searchText) ||
-            ALWAYS_ASK_PAYMENT.containsMatchIn(searchText) ||
-            ALWAYS_ASK_DESTRUCTIVE_SYS.containsMatchIn(searchText) ||
-            STANDARD_CONFIRM_WORDS.containsMatchIn(searchText)
+        return matchesCredential(searchText) ||
+            matchesPayment(searchText) ||
+            matchesDestructiveSys(searchText) ||
+            matchesStandardConfirm(searchText)
     }
 
     private fun isBackOutButton(lowerText: String): Boolean = BACK_OUT_WORDS.matches(lowerText.trim())
@@ -367,10 +410,22 @@ class SafetyGate(
                 "contrase[ñn]a|c[óo]digo\\s+de\\s+verificaci[óo]n|c[óo]digo\\s+de\\s+seguridad|iniciar\\s+sesi[óo]n|" +
                 // German
                 "passwort|kennwort|best[äa]tigungscode|sicherheitscode|anmelden|" +
+                // Portuguese
+                "senha|senhas|c[óo]digo\\s+de\\s+verifica[çc][ãa]o|c[óo]digo\\s+de\\s+seguran[çc]a|iniciar\\s+sess[ãa]o|" +
+                // Russian
+                "парол[ьяеюи]|паролей|паролем|код\\s+подтверждения|код\\s+безопасности|войти|" +
                 // Arabic
                 "كلمة\\s+المرور|كلمة\\s+السر|رمز\\s+التحقق|رمز\\s+الأمان|تسجيل\\s+الدخول" +
             ")$WB_END",
             RegexOption.IGNORE_CASE
+        )
+
+        // Non-space-delimited scripts (Hindi Devanagari, Chinese, Japanese, Korean)
+        private val ALWAYS_ASK_CREDENTIAL_SUBSTRING = Regex(
+            "पासवर्ड|ओटीपी|पिन|लॉग\\s*इन|साइन\\s*इन|" +
+                "密码|密碼|验证码|驗證碼|安全码|登录|登入|" +
+                "パスワード|暗証番号|認証コード|ログイン|サインイン|" +
+                "비밀번호|인증번호|인증\\s*코드|로그인"
         )
 
         private val ALWAYS_ASK_PAYMENT = Regex(
@@ -379,16 +434,31 @@ class SafetyGate(
                 "buy|buy\\s*now|purchase|checkout|check[\\s-]+out|place\\s+order|confirm\\s+order|" +
                 "transfer|send\\s+money|upi|paypal|gpay|google\\s+pay|apple\\s+pay|paytm|phonepe|venmo|zelle|cash\\s*app|" +
                 "wire|subscribe|authorize|sign\\s+document|e[\\s-]*sign|book\\s+now|" +
+                // Hinglish (Romanized Hindi)
+                "pay\\s+(?:karo|kardo|karein|karen|kijiye|karna|kar\\s+(?:do|dena|dijiye|dein))|" +
+                "khar(?:i|ee)d(?:o|iye|ein|en|na)|khar(?:i|ee)d\\s+(?:lo|lijiye|len|lein|do|dijiye|dein)|" +
+                "bhugtaa?n(?:\\s+(?:karo|kardo|karein|karen|kijiye|karna|kar\\s+(?:do|dena|dijiye|dein)))?|" +
+                "(?<!alphabetical )(?<!ascending )(?<!descending )(?<!reverse )(?<!numerical )(?<!chronological )(?<!sahi )(?<!ulta )order\\s+(?:place\\s+)?(?:karo|kardo|karein|karen|kijiye|karna|kar\\s+(?:do|dena|dijiye|dein))|" +
                 // French
                 "payer|payer\\s+maintenant|paiement|acheter|passer\\s+commande|valider\\s+la\\s+commande|virement|" +
-                // Spanish
-                "pagar|pagar\\s+ahora|pago|comprar|realizar\\s+pedido|confirmar\\s+pedido|confirmar\\s+pago|transferir|" +
+                // Spanish & Portuguese
+                "pagar|pagar\\s+ahora|pagar\\s+agora|pago|pagamento|comprar|finalizar\\s+compra|" +
+                "realizar\\s+pedido|confirmar\\s+pedido|confirmar\\s+pago|confirmar\\s+pagamento|transferir|" +
                 // German
                 "bezahlen|jetzt\\s+bezahlen|zahlung|kaufen|jetzt\\s+kaufen|kostenpflichtig\\s+bestellen|[üu]berweisen|" +
+                // Russian
+                "оплатить|оплати|оплата|купить|купи|покупка|перевести|оформить\\s+заказ|" +
                 // Arabic
                 "دفع|ادفع|ادفع\\s+الآن|الدفع|شراء|اشتر|إتمام\\s+الطلب|تحويل" +
             ")$WB_END",
             RegexOption.IGNORE_CASE
+        )
+
+        private val ALWAYS_ASK_PAYMENT_SUBSTRING = Regex(
+            "भुगतान|खरीद|पेमेंट|ऑर्डर\\s*करें|ऑर्डर\\s*करो|" +
+                "支付|付款|购买|購買|结账|結帳|下单|下單|转账|轉帳|" +
+                "支払|購入|決済|送金|注文する|注文を確定|注文確定|" +
+                "결제|구매|구입|송금|주문하|주문\\s*확정"
         )
 
         private val ALWAYS_ASK_DESTRUCTIVE_SYS = Regex(
@@ -397,22 +467,50 @@ class SafetyGate(
                 "deactivate\\s+account|delete\\s+account|close\\s+account|device\\s+admin|revoke\\s+all|" +
                 // French
                 "d[ée]sinstaller|supprimer\\s+le\\s+compte|r[ée]initialisation\\s+d'usine|effacer\\s+tout|" +
-                // Spanish
-                "desinstalar|eliminar\\s+cuenta|borrar\\s+cuenta|restablecer\\s+de\\s+f[áa]brica|" +
+                // Spanish & Portuguese
+                "desinstalar|eliminar\\s+cuenta|borrar\\s+cuenta|excluir\\s+conta|apagar\\s+conta|" +
+                "restablecer\\s+de\\s+f[áa]brica|redefinir\\s+para\\s+f[áa]brica|" +
                 // German
                 "deinstallieren|konto\\s+l[öo]schen|account\\s+l[öo]schen|werkseinstellungen|" +
+                // Russian
+                "деинсталлировать|удалить\\s+приложение|удалить\\s+аккаунт|сброс\\s+настроек|" +
                 // Arabic
                 "إلغاء\\s+التثبيت|حذف\\s+الحساب|إعادة\\s+ضبط\\s+المصنع|مسح\\s+البيانات" +
             ")$WB_END",
             RegexOption.IGNORE_CASE
         )
 
+        private val ALWAYS_ASK_DESTRUCTIVE_SYS_SUBSTRING = Regex(
+            "अनइंस्टॉल|फ़ैक्टरी\\s*रीसेट|फैक्टरी\\s*रीसेट|अकाउंट\\s*हटा|" +
+                "卸载|卸載|恢复出厂|恢復出廠|注销账号|註銷帳號|" +
+                "アンインストール|初期化|アカウント削除|" +
+                "앱\\s*삭제|공장\\s*초기화|계정\\s*삭제|회원\\s*탈퇴"
+        )
+
         private val STANDARD_CONFIRM_WORDS = Regex(
             "$WB_START(?:" +
                 "send|post|publish|tweet|reply|forward|share|delete|remove|trash|clear\\s+all|" +
-                "call|dial|block|report|log\\s*out|sign\\s*out|submit|order|unsubscribe" +
+                "call|dial|block|report|log\\s*out|sign\\s*out|submit|" +
+                "(?<!alphabetical )(?<!ascending )(?<!descending )(?<!reverse )(?<!numerical )(?<!chronological )(?<!sahi )(?<!ulta )order|" +
+                "unsubscribe|" +
+                // Hinglish (Romanized Hindi)
+                "bhej(?:o|iye|ein|en|na|do|de)|bhej\\s+(?:do|de|dena|dijiye|dein|den)|" +
+                "(?<!popup )(?<!pop-up )(?<!filter )(?<!filters )(?<!ad )(?<!ads )(?<!banner )(?<!notification )(?<!overlay )(?<!selection )(?:hatao|hataiye|hatayein|hatana|hataa?\\s+(?:do|de|dena|dijiye|dein|den))|" +
+                "mitao|mitaiye|mitayein|mitana|mitaa?\\s+(?:do|de|dena|dijiye|dein|den)|" +
+                "delete\\s+(?:karo|kardo|karein|karen|kijiye|karna|kar\\s+(?:do|dena|dijiye|dein))|" +
+                // Portuguese
+                "enviar|envie|apagar|apague|excluir|exclua|remover|" +
+                // Russian
+                "удалить|удали|удаление|отправить|отправь|отправка" +
             ")$WB_END",
             RegexOption.IGNORE_CASE
+        )
+
+        private val STANDARD_CONFIRM_SUBSTRING = Regex(
+            "हटा|भेज|मिटा|डिलीट|" +
+                "发送|發送|删除|刪除|移除|" +
+                "送信|削除|消去|" +
+                "삭제|보내|전송|지우기|제거"
         )
 
         private val DIALOG_COMMIT_WORDS = Regex(
