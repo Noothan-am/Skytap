@@ -79,8 +79,8 @@ class SafetyGate(
             return SafetyVerdict.Allow("fast-path benign action", fastPath = true)
         }
 
-        // 5. Standard confirmation checks (sends, deletes, calls, multiline typing)
-        standardConfirmReason(command, targets)?.let { reason ->
+        // 5. Standard confirmation checks (sends, chat Enter, deletes, calls, bookings, multiline typing)
+        standardConfirmReason(command, targets, frame)?.let { reason ->
             return if (confirmationsEnabled) {
                 SafetyVerdict.Confirm(
                     reason = reason,
@@ -252,7 +252,11 @@ class SafetyGate(
         }
     }
 
-    private fun standardConfirmReason(command: MobileCommand, targets: List<UiElement>): String? {
+    private fun standardConfirmReason(
+        command: MobileCommand,
+        targets: List<UiElement>,
+        frame: ScreenFrame
+    ): String? {
         // Multiline typed text may hit Return and prematurely send a message
         val typed = when (command) {
             is MobileCommand.TypeText -> command.text
@@ -267,6 +271,22 @@ class SafetyGate(
             val lower = SafetyNormalizer.foldHomoglyphs(command.target).trim().lowercase(Locale.ROOT)
             if (lower.startsWith("tel:") || lower.startsWith("sms:") || lower.startsWith("mailto:")) {
                 return "Starting call, SMS, or email draft"
+            }
+        }
+
+        // Pressing Enter inside WhatsApp/messaging/mail apps (when NOT in a search bar) can send a message
+        if (command is MobileCommand.Nav && command.action == MobileNavAction.ENTER) {
+            val focused = targets.firstOrNull()
+            val focusedText = focused?.let { SafetyNormalizer.buildSearchText(it.allNames()) }.orEmpty()
+            val isSearch = focusedText.isNotEmpty() && SEARCH_FIELD_REGEX.containsMatchIn(focusedText)
+            if (!isSearch) {
+                val appInfo = "${frame.packageName} ${frame.appLabel}"
+                val inChatOrMail = CHAT_OR_MAIL_APP_REGEX.containsMatchIn(appInfo)
+                val inMessageField = focusedText.isNotEmpty() && MESSAGE_INPUT_REGEX.containsMatchIn(focusedText)
+                if (inChatOrMail || inMessageField) {
+                    val label = frame.appLabel.ifBlank { frame.packageName.ifBlank { "chat" } }
+                    return "Final step: pressing Enter to send or submit in $label"
+                }
             }
         }
 
@@ -489,8 +509,9 @@ class SafetyGate(
 
         private val STANDARD_CONFIRM_WORDS = Regex(
             "$WB_START(?:" +
-                "send|post|publish|tweet|reply|forward|share|delete|remove|trash|clear\\s+all|" +
-                "call|dial|block|report|log\\s*out|sign\\s*out|submit|" +
+                "send|send\\s+message|post|publish|tweet|reply|forward|share|delete|remove|trash|clear\\s+all|" +
+                "call|dial|video\\s+call|voice\\s+call|start\\s+call|place\\s+call|" +
+                "book|reserve|block|report|log\\s*out|sign\\s*out|submit|" +
                 "(?<!alphabetical )(?<!ascending )(?<!descending )(?<!reverse )(?<!numerical )(?<!chronological )(?<!sahi )(?<!ulta )order|" +
                 "unsubscribe|" +
                 // Hinglish (Romanized Hindi)
@@ -515,6 +536,21 @@ class SafetyGate(
 
         private val DIALOG_COMMIT_WORDS = Regex(
             "$WB_START(?:ok|confirm|continue|yes|allow|grant|accept|proceed|agree)$WB_END",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val SEARCH_FIELD_REGEX = Regex(
+            "$WB_START(?:search|find|query|url|address|omnibox)$WB_END",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val CHAT_OR_MAIL_APP_REGEX = Regex(
+            "(?:whatsapp|telegram|signal|messenger|messages|mms|sms|slack|discord|teams|gmail|mail|outlook|chat|instagram|twitter)",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val MESSAGE_INPUT_REGEX = Regex(
+            "$WB_START(?:message|type\\s+a\\s+message|reply|compose|comment|chat|post|caption|email)$WB_END",
             RegexOption.IGNORE_CASE
         )
     }

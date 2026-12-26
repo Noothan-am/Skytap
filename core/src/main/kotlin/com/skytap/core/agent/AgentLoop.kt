@@ -307,6 +307,16 @@ class AgentLoop(
                             }
                         }
 
+                        if (cmd is MobileCommand.Nav &&
+                            cmd.action == MobileNavAction.ENTER &&
+                            turnTypedWithoutSubmit &&
+                            effectiveMode != AgentMode.DRY_RUN &&
+                            effectiveMode != AgentMode.GUIDE
+                        ) {
+                            // Brief human-like pause so autocomplete/IME action key updates after typing
+                            delay(180L)
+                        }
+
                         if (cmd.isMutating) {
                             turnMutating.add(cmd)
                             when (cmd) {
@@ -339,6 +349,16 @@ class AgentLoop(
                         } else {
                             null
                         }
+                        val finalStepReason = if (dupSendReason == null &&
+                            config.confirmFinalStep &&
+                            effectiveMode != AgentMode.DRY_RUN &&
+                            effectiveMode != AgentMode.GUIDE &&
+                            shouldConfirmFinalStep(cmd, frame, turn)
+                        ) {
+                            "Final step approval: confirm before completing this action"
+                        } else {
+                            null
+                        }
 
                         val step = runCommand(
                             command = cmd,
@@ -346,7 +366,7 @@ class AgentLoop(
                             mode = effectiveMode,
                             gate = gate,
                             confirmTimeoutMs = confirmTimeoutMs,
-                            forceAlwaysAskReason = dupSendReason,
+                            forceAlwaysAskReason = dupSendReason ?: finalStepReason,
                             turn = turn,
                             source = provider.name,
                             obsMs = obsMs,
@@ -938,6 +958,34 @@ class AgentLoop(
 
     private fun isSearchField(el: UiElement): Boolean =
         SEARCH_FIELD_REGEX.containsMatchIn(el.allNames().joinToString(" "))
+
+    private fun shouldConfirmFinalStep(command: MobileCommand, frame: ScreenFrame, turn: Int): Boolean {
+        if (turn < 2) return false
+        return when (command) {
+            is MobileCommand.ElementPress -> {
+                val target = frame.elementById(command.elementId)
+                target == null || (!target.editable && !isSearchField(target))
+            }
+            is MobileCommand.ElementDoubleTap -> {
+                val target = frame.elementById(command.elementId)
+                target == null || (!target.editable && !isSearchField(target))
+            }
+            is MobileCommand.Tap -> {
+                val targets = frame.elementsAt(command.x, command.y)
+                targets.none { it.editable || isSearchField(it) }
+            }
+            is MobileCommand.DoubleTap -> {
+                val targets = frame.elementsAt(command.x, command.y)
+                targets.none { it.editable || isSearchField(it) }
+            }
+            is MobileCommand.Nav -> {
+                if (command.action != MobileNavAction.ENTER) return false
+                val focused = frame.focusedElement()
+                focused == null || !isSearchField(focused)
+            }
+            else -> false
+        }
+    }
 
     companion object {
         const val MAX_NOTES = 8

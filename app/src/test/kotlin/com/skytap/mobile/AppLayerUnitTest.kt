@@ -542,6 +542,18 @@ class AppLayerUnitTest {
         assertFalse(SkyTapAccessibilityService.isSafeSearchSubmitButton("", "Voice search", "com.google.android.youtube:id/voice_search"))
         assertFalse(SkyTapAccessibilityService.isSafeSearchSubmitButton("", "Clear search query", ""))
         assertFalse(SkyTapAccessibilityService.isSafeSearchSubmitButton("Send", "", ""))
+
+        assertTrue(SkyTapAccessibilityService.isChatPackage("com.whatsapp"))
+        assertFalse(SkyTapAccessibilityService.isChatPackage("com.google.android.youtube"))
+        assertTrue(SkyTapAccessibilityService.isSafeChatSendButton("", "Send", "com.whatsapp:id/send"))
+        assertFalse(SkyTapAccessibilityService.isSafeChatSendButton("", "Voice message", "com.whatsapp:id/voice_note_btn"))
+
+        val exactScore = SkyTapAccessibilityService.scoreSearchSuggestion("food vlogs", "food vlogs", 240, true)
+        val partialScore = SkyTapAccessibilityService.scoreSearchSuggestion("food vlogs", "food vlogs india", 360, true)
+        val unrelatedScore = SkyTapAccessibilityService.scoreSearchSuggestion("food vlogs", "Settings", 240, true)
+        assertTrue(exactScore > partialScore)
+        assertTrue(partialScore > 0)
+        assertEquals(Int.MIN_VALUE, unrelatedScore)
     }
 }
 

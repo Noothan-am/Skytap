@@ -1379,10 +1379,16 @@ private fun SettingsTab(
                 Text("Safety & Privacy", fontWeight = FontWeight.SemiBold, color = colors.onSurface)
 
                 SettingToggleRow(
-                    title = "Confirm sends, deletes & calls",
-                    subtitle = "Passwords, logins, payments/UPI & uninstall ALWAYS ask even if off",
+                    title = "Confirm sends, chat Enter, deletes & calls",
+                    subtitle = "WhatsApp/chat sends & Enter, calls, bookings, deletes ask first; passwords, payments/UPI & uninstall ALWAYS ask",
                     checked = cfg.confirmationsEnabled,
                     onCheckedChange = { v -> controller.updateConfig { it.copy(confirmationsEnabled = v) } }
+                )
+                SettingToggleRow(
+                    title = "Ask approval before final step",
+                    subtitle = "Prompt before tapping a final result, video, or committing action on follow-up turns",
+                    checked = cfg.confirmFinalStep,
+                    onCheckedChange = { v -> controller.updateConfig { it.copy(confirmFinalStep = v) } }
                 )
                 SettingToggleRow(
                     title = "Allow Touch Mode (full gesture control)",

@@ -1036,4 +1036,113 @@ class CoreParityLoopTest {
         assertTrue(userMsg.contains("SkyTap itself is currently in front"))
         assertTrue(userMsg.contains("do NOT ask the user to type or tap"))
     }
+
+    @Test
+    fun `safety gate asks approval for WhatsApp Enter in message box but allows Enter in search bar`() {
+        val gate = com.skytap.core.safety.SafetyGate(confirmationsEnabled = true)
+
+        val whatsappChatFrame = ScreenFrame(
+            width = 1080,
+            height = 2400,
+            packageName = "com.whatsapp",
+            appLabel = "WhatsApp",
+            elements = listOf(
+                UiElement(
+                    id = 1,
+                    role = "textfield",
+                    hint = "Message",
+                    bounds = RectPx(100, 2100, 860, 2240),
+                    clickable = true,
+                    editable = true,
+                    focused = true
+                )
+            )
+        )
+        val chatVerdict = gate.evaluate(
+            MobileCommand.Nav(com.skytap.core.commands.MobileNavAction.ENTER),
+            whatsappChatFrame,
+            AgentMode.ASSIST
+        )
+        assertTrue("Expected Confirm for WhatsApp message Enter, got $chatVerdict", chatVerdict is com.skytap.core.safety.SafetyVerdict.Confirm)
+
+        val youtubeSearchFrame = ScreenFrame(
+            width = 1080,
+            height = 2400,
+            packageName = "com.google.android.youtube",
+            appLabel = "YouTube",
+            elements = listOf(
+                UiElement(
+                    id = 1,
+                    role = "textfield",
+                    hint = "Search YouTube",
+                    text = "food vlogs",
+                    bounds = RectPx(100, 60, 900, 180),
+                    clickable = true,
+                    editable = true,
+                    focused = true
+                )
+            )
+        )
+        val ytVerdict = gate.evaluate(
+            MobileCommand.Nav(com.skytap.core.commands.MobileNavAction.ENTER),
+            youtubeSearchFrame,
+            AgentMode.ASSIST
+        )
+        assertTrue("Expected Allow for YouTube search Enter, got $ytVerdict", ytVerdict is com.skytap.core.safety.SafetyVerdict.Allow)
+    }
+
+    @Test
+    fun `confirmFinalStep prompts approval before final follow-up action in AgentLoop`() = runTest {
+        withServer { server ->
+            // Turn 1: open search & type (no confirm needed on Turn 1)
+            server.enqueue(MockResponse().setBody(openAiSse("type #1 \"food vlogs\"\nenter\n")))
+            // Turn 2: tap final video result #2 -> confirmFinalStep must prompt user!
+            server.enqueue(MockResponse().setBody(openAiSse("press #2\ndone \"Opened food vlog\"\n")))
+
+            val confirmPrompts = mutableListOf<String>()
+            val executed = mutableListOf<MobileCommand>()
+            val loop = AgentLoop(
+                observer = object : ScreenObserver {
+                    override suspend fun captureFrame(includeImage: Boolean) = ScreenFrame(
+                        width = 1080,
+                        height = 2400,
+                        packageName = "com.google.android.youtube",
+                        appLabel = "YouTube",
+                        elements = listOf(
+                            UiElement(1, "textfield", hint = "Search YouTube", bounds = RectPx(50, 80, 950, 180), clickable = true, editable = true, focused = true),
+                            UiElement(2, "button", text = "Best Delhi Street Food Vlog", bounds = RectPx(50, 300, 1000, 600), clickable = true)
+                        )
+                    )
+                },
+                executor = object : ActionExecutor {
+                    override suspend fun execute(command: MobileCommand, frame: ScreenFrame, mode: AgentMode): ExecutionResult {
+                        executed.add(command)
+                        return ExecutionResult(true, "ok")
+                    }
+                },
+                confirmHandler = object : ConfirmationHandler {
+                    override suspend fun requestConfirmation(summary: String, reason: String, alwaysAsk: Boolean, timeoutMs: Long): Boolean {
+                        confirmPrompts.add("$summary | $reason")
+                        return true
+                    }
+                },
+                providerFactory = ProviderFactory(ApiKeyLookup { null })
+            )
+
+            val events = mutableListOf<AgentEvent>()
+            loop.run(
+                "give me food vlogs",
+                SkyTapConfig(
+                    providerVendor = ProviderVendor.OLLAMA,
+                    ollamaBaseUrl = server.url("/v1").toString(),
+                    mode = AgentMode.ASSIST,
+                    confirmFinalStep = true
+                )
+            ) { events.add(it) }
+
+            assertEquals("Expected 1 final-step approval prompt (for Turn 2 video tap)", 1, confirmPrompts.size)
+            assertTrue(confirmPrompts.single().contains("Final step approval"))
+            assertTrue(events.any { it is AgentEvent.Completed })
+        }
+    }
 }

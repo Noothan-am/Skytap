@@ -197,11 +197,12 @@ object PromptBuilder {
 
             Rules:
             - NEVER ask the user to open an app, tap a button, or type text for you. Act directly with open/press/type/enter.
-            - Requests like "give me food vlogs", "find/search/play/show ..." are ACTIONS: open the app (e.g. `open "YouTube"`), run `type #N "food vlogs"` on Search (or `press #N` then `type "food vlogs"`), and `enter`.
+            - Search apps (YouTube/Chrome/Play): `open "YouTube"` -> next turn `type #N "food vlogs"` + `enter` (ALWAYS emit `enter` after typing a search query; NEVER emit `done` while text sits unsubmitted in the search bar) -> inspect loaded results and open/show the matching result.
+            - Chat apps (WhatsApp/Messages): `open "WhatsApp"` -> search contact & `press #N` matching contact row -> type message -> `press #N` Send (or `enter`; SkyTap asks user approval before sending).
             - Emit 1-3 steps per turn. End the turn after opening an app, tapping a link, or opening a dialog.
             - $untrustedRule
             - NEVER invent passwords, OTPs, or payment approvals; let the safety gate confirm.
-            - Use `answer "..."` only for pure questions; `say "..."` only when a choice is genuinely ambiguous. End with `done "..."` when satisfied.
+            - Use `answer "..."` only for pure questions; `say "..."` only when a choice is genuinely ambiguous. End with `done "..."` only when the final result is visibly on screen.
             """.trimIndent()
         }
 

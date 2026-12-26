@@ -223,23 +223,30 @@ class SkyTapAccessibilityService : AccessibilityService() {
                     if (canCollectElement) {
                         val role = simplifyRole(cls)
                         val rawText = if (isPass) "" else node.text?.toString().orEmpty().trim()
-                        val desc = if (isPass) "" else node.contentDescription?.toString().orEmpty().trim()
+                        val rawDesc = if (isPass) "" else node.contentDescription?.toString().orEmpty().trim()
+                        val aggregatedDesc = if (!isPass && rawText.isEmpty() && rawDesc.isEmpty() &&
+                            node.isClickable && !node.isEditable && !node.isScrollable && node.childCount > 0
+                        ) {
+                            extractChildSummaryText(node)
+                        } else {
+                            rawDesc
+                        }
                         val hint = node.hintText?.toString().orEmpty().trim()
                         val viewId = node.viewIdResourceName?.toString().orEmpty()
 
                         val interesting = (node.isClickable || node.isEditable || node.isScrollable ||
-                            node.isFocusable || isPass || rawText.isNotEmpty() || desc.isNotEmpty()) &&
+                            node.isFocusable || isPass || rawText.isNotEmpty() || aggregatedDesc.isNotEmpty()) &&
                             bounds.width >= 6 && bounds.height >= 6
 
                         if (interesting && (node.isClickable || node.isEditable || node.isScrollable ||
-                                isPass || rawText.length in 1..120 || desc.isNotEmpty())
+                                isPass || rawText.length in 1..120 || aggregatedDesc.isNotEmpty())
                         ) {
                             elements.add(
                                 UiElement(
                                     id = nextId++,
                                     role = role,
                                     text = rawText.take(120),
-                                    contentDescription = desc.take(120),
+                                    contentDescription = aggregatedDesc.take(120),
                                     hint = hint.take(80),
                                     viewId = viewId,
                                     bounds = bounds,
@@ -368,7 +375,7 @@ class SkyTapAccessibilityService : AccessibilityService() {
                     return ExecutionResult(false, staleTargetMessage(command.elementId))
                 }
                 val axOk = try {
-                    node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    clickNodeOrClickableAncestor(node)
                 } finally {
                     recycleIfNeeded(node)
                 }
@@ -794,30 +801,140 @@ class SkyTapAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun extractChildSummaryText(container: AccessibilityNodeInfo): String {
+        val parts = mutableListOf<String>()
+        val stack = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
+        val count = container.childCount.coerceAtMost(12)
+        for (i in count - 1 downTo 0) {
+            val child = runCatching { container.getChild(i) }.getOrNull() ?: continue
+            stack.addLast(child to 1)
+        }
+        var visited = 0
+        while (stack.isNotEmpty() && visited < 24 && parts.size < 3) {
+            val (node, depth) = stack.removeLast()
+            visited++
+            try {
+                if (!node.isVisibleToUser) continue
+                if (node.isPassword) continue
+                val txt = node.text?.toString()?.trim().orEmpty()
+                val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                val piece = txt.ifEmpty { desc }
+                if (piece.isNotEmpty() && parts.none { it.equals(piece, ignoreCase = true) }) {
+                    parts.add(piece.take(60))
+                }
+                if (depth < 4) {
+                    val childCount = node.childCount.coerceAtMost(8)
+                    for (i in childCount - 1 downTo 0) {
+                        val c = runCatching { node.getChild(i) }.getOrNull() ?: continue
+                        stack.addLast(c to depth + 1)
+                    }
+                }
+            } finally {
+                recycleIfNeeded(node)
+            }
+        }
+        while (stack.isNotEmpty()) {
+            recycleIfNeeded(stack.removeLast().first)
+        }
+        return parts.joinToString(" — ").take(120)
+    }
+
+    private fun clickNodeOrClickableAncestor(node: AccessibilityNodeInfo): Boolean {
+        if (node.isClickable && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+            return true
+        }
+        if (node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+            return true
+        }
+        var current: AccessibilityNodeInfo? = runCatching { node.parent }.getOrNull()
+        var hops = 0
+        while (current != null && hops < 4) {
+            val parent = current
+            hops++
+            val nextParent = try {
+                if (parent.isClickable && parent.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                    return true
+                }
+                runCatching { parent.parent }.getOrNull()
+            } finally {
+                recycleIfNeeded(parent)
+            }
+            current = nextParent
+        }
+        recycleIfNeeded(current)
+        return false
+    }
+
     private suspend fun performImeEnter(): Boolean {
-        val focused = awaitEditableInputNode(timeoutMs = 300L, allowUnfocusedFallback = true)
+        val beforeSeq = currentUiChangeSeq()
+        var queryText = ""
+        var inputBottomY = 0
+        var appPkg = _foregroundPackage.value
+        var isSearchInput = false
+        var isChatMessageInput = false
+
+        val focused = awaitEditableInputNode(timeoutMs = 350L, allowUnfocusedFallback = true)
         if (focused != null) {
             try {
+                queryText = focused.text?.toString()?.trim().orEmpty()
+                val rect = Rect()
+                focused.getBoundsInScreen(rect)
+                inputBottomY = rect.bottom
+                appPkg = focused.packageName?.toString().orEmpty().ifBlank { appPkg }
+                val hint = focused.hintText?.toString().orEmpty()
+                val desc = focused.contentDescription?.toString().orEmpty()
+                val vid = focused.viewIdResourceName?.toString().orEmpty()
+                val meta = "$hint $desc $vid"
+                isSearchInput = SEARCH_INPUT_HINT_REGEX.containsMatchIn(meta)
+                isChatMessageInput = !isSearchInput && (isChatPackage(appPkg) || CHAT_MESSAGE_INPUT_REGEX.containsMatchIn(meta))
+
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    if (focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)) {
-                        return true
+                    val imeAccepted = focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                    if (imeAccepted) {
+                        delay(260L)
+                        // Verify the app actually reacted (YouTube/WhatsApp sometimes return true while ignoring ACTION_IME_ENTER)
+                        if (currentUiChangeSeq() != beforeSeq) {
+                            return true
+                        }
                     }
                 }
             } finally {
                 recycleIfNeeded(focused)
             }
+        } else {
+            isChatMessageInput = isChatPackage(appPkg)
         }
 
-        // Fallback 1: Click the soft keyboard's Search / Go / Enter / Done action key
-        if (pressKeyboardImeActionKey()) {
-            return true
+        // Fallback 1: Click/tap the soft keyboard's Search / Go / Enter / Done key (or Send key after SafetyGate-approved chat Enter)
+        if (pressKeyboardImeActionKey(allowChatSendKey = isChatMessageInput)) {
+            delay(220L)
+            if (currentUiChangeSeq() != beforeSeq) return true
         }
 
         // Fallback 2: Click an explicit in-app Search submit button (never Send/Pay/Delete)
-        return pressAppSearchSubmitButton()
+        if (!isChatMessageInput && pressAppSearchSubmitButton()) {
+            delay(220L)
+            if (currentUiChangeSeq() != beforeSeq) return true
+        }
+
+        // Fallback 3 (YouTube / WhatsApp Search / Play Store): tap the matching search autocomplete suggestion right below the search bar
+        if (isSearchInput && queryText.isNotEmpty()) {
+            if (pressSearchSuggestionMatch(queryText, inputBottomY)) {
+                return true
+            }
+        }
+
+        // Fallback 4 (WhatsApp / Chat message box, ALREADY approved by SafetyGate): click the visible Send button
+        // (WhatsApp's default setting makes keyboard Enter insert a newline instead of sending!)
+        if (isChatMessageInput && pressChatSendButton()) {
+            return true
+        }
+
+        // Fallback 5: Tap bottom-right IME action key of the visible soft keyboard window (universal on Gboard/Samsung/OEM keyboards)
+        return tapImeBottomRightActionKey()
     }
 
-    private suspend fun pressKeyboardImeActionKey(): Boolean {
+    private suspend fun pressKeyboardImeActionKey(allowChatSendKey: Boolean = false): Boolean {
         val visibleWindows = runCatching { windows }.getOrNull().orEmpty()
         val imeWindows = visibleWindows.filter { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
         val rect = Rect()
@@ -840,7 +957,9 @@ class SkyTapAccessibilityService : AccessibilityService() {
                     val label = node.text?.toString().orEmpty()
                     val desc = node.contentDescription?.toString().orEmpty()
                     val vid = node.viewIdResourceName?.toString().orEmpty()
-                    if (node.isClickable && isSafeImeActionKey(label, desc, vid)) {
+                    val safeMatch = isSafeImeActionKey(label, desc, vid) ||
+                        (allowChatSendKey && isSafeChatSendButton(label, desc, vid))
+                    if (safeMatch) {
                         matchedNode = node
                         kept = true
                         break
@@ -863,7 +982,7 @@ class SkyTapAccessibilityService : AccessibilityService() {
             if (matchedNode != null) {
                 val clicked = try {
                     matchedNode.getBoundsInScreen(rect)
-                    matchedNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    clickNodeOrClickableAncestor(matchedNode)
                 } finally {
                     recycleIfNeeded(matchedNode)
                 }
@@ -876,6 +995,137 @@ class SkyTapAccessibilityService : AccessibilityService() {
             }
         }
         return false
+    }
+
+    private suspend fun pressSearchSuggestionMatch(queryText: String, minTopY: Int): Boolean {
+        val root = acquireActiveAppRoot() ?: return false
+        if (root.packageName?.toString() == packageName) {
+            recycleIfNeeded(root)
+            return false
+        }
+        val rect = Rect()
+        var bestNode: AccessibilityNodeInfo? = null
+        var bestScore = Int.MIN_VALUE
+
+        data class Item(val node: AccessibilityNodeInfo, val depth: Int)
+        val stack = ArrayDeque<Item>()
+        stack.addLast(Item(root, 0))
+        var visited = 0
+
+        while (stack.isNotEmpty() && visited < MAX_SCAN_NODES) {
+            val item = stack.removeLast()
+            val node = item.node
+            visited++
+            var kept = false
+            try {
+                if (!node.isVisibleToUser || node.isPassword || node.isEditable) continue
+                node.getBoundsInScreen(rect)
+                if (rect.top >= (minTopY - 8).coerceAtLeast(0) && rect.width() >= 20 && rect.height() >= 20) {
+                    val label = node.text?.toString()?.trim().orEmpty()
+                    val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                    val candidateText = label.ifEmpty { desc }
+                    val score = scoreSearchSuggestion(queryText, candidateText, rect.top, node.isClickable)
+                    if (score > bestScore) {
+                        recycleIfNeeded(bestNode)
+                        bestNode = node
+                        bestScore = score
+                        kept = true
+                    }
+                }
+                if (item.depth < MAX_SEARCH_DEPTH) {
+                    val count = node.childCount
+                    for (i in count - 1 downTo 0) {
+                        val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
+                        stack.addLast(Item(child, item.depth + 1))
+                    }
+                }
+            } finally {
+                if (!kept) recycleIfNeeded(node)
+            }
+        }
+        while (stack.isNotEmpty()) {
+            recycleIfNeeded(stack.removeLast().node)
+        }
+
+        if (bestNode == null) return false
+        val clicked = try {
+            bestNode.getBoundsInScreen(rect)
+            clickNodeOrClickableAncestor(bestNode)
+        } finally {
+            recycleIfNeeded(bestNode)
+        }
+        if (clicked) return true
+        return rect.width() > 4 && rect.height() > 4 &&
+            dispatchTapGesture(rect.centerX().toFloat(), rect.centerY().toFloat(), 50L)
+    }
+
+    private suspend fun pressChatSendButton(): Boolean {
+        val root = acquireActiveAppRoot() ?: return false
+        if (root.packageName?.toString() == packageName) {
+            recycleIfNeeded(root)
+            return false
+        }
+        val rect = Rect()
+        data class Item(val node: AccessibilityNodeInfo, val depth: Int)
+        val stack = ArrayDeque<Item>()
+        stack.addLast(Item(root, 0))
+        var visited = 0
+        var matchedNode: AccessibilityNodeInfo? = null
+
+        while (stack.isNotEmpty() && visited < MAX_SCAN_NODES) {
+            val item = stack.removeLast()
+            val node = item.node
+            visited++
+            var kept = false
+            try {
+                if (!node.isVisibleToUser) continue
+                if (node.isClickable && !node.isEditable && !node.isPassword) {
+                    val label = node.text?.toString().orEmpty()
+                    val desc = node.contentDescription?.toString().orEmpty()
+                    val vid = node.viewIdResourceName?.toString().orEmpty()
+                    if (isSafeChatSendButton(label, desc, vid)) {
+                        matchedNode = node
+                        kept = true
+                        break
+                    }
+                }
+                if (item.depth < MAX_SEARCH_DEPTH) {
+                    val count = node.childCount
+                    for (i in count - 1 downTo 0) {
+                        val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
+                        stack.addLast(Item(child, item.depth + 1))
+                    }
+                }
+            } finally {
+                if (!kept) recycleIfNeeded(node)
+            }
+        }
+        while (stack.isNotEmpty()) {
+            recycleIfNeeded(stack.removeLast().node)
+        }
+
+        if (matchedNode == null) return false
+        val clicked = try {
+            matchedNode.getBoundsInScreen(rect)
+            clickNodeOrClickableAncestor(matchedNode)
+        } finally {
+            recycleIfNeeded(matchedNode)
+        }
+        if (clicked) return true
+        return rect.width() > 4 && rect.height() > 4 &&
+            dispatchTapGesture(rect.centerX().toFloat(), rect.centerY().toFloat(), 50L)
+    }
+
+    private suspend fun tapImeBottomRightActionKey(): Boolean {
+        val visibleWindows = runCatching { windows }.getOrNull().orEmpty()
+        val imeWin = visibleWindows.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+            ?: return false
+        val rect = Rect()
+        runCatching { imeWin.getBoundsInScreen(rect) }
+        if (rect.width() < 200 || rect.height() < 150) return false
+        val tapX = rect.right - rect.width() * 0.085f
+        val tapY = rect.bottom - rect.height() * 0.13f
+        return dispatchTapGesture(tapX, tapY, 55L)
     }
 
     private suspend fun pressAppSearchSubmitButton(): Boolean {
@@ -926,7 +1176,7 @@ class SkyTapAccessibilityService : AccessibilityService() {
         if (matchedNode == null) return false
         val clicked = try {
             matchedNode.getBoundsInScreen(rect)
-            matchedNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            clickNodeOrClickableAncestor(matchedNode)
         } finally {
             recycleIfNeeded(matchedNode)
         }
@@ -1341,6 +1591,63 @@ class SkyTapAccessibilityService : AccessibilityService() {
             return trimmedLabel.equals("Search", ignoreCase = true) ||
                 trimmedDesc.equals("Search", ignoreCase = true) ||
                 trimmedDesc.equals("Submit search", ignoreCase = true)
+        }
+
+        private val CHAT_PACKAGE_REGEX = Regex(
+            "(?:whatsapp|telegram|signal|messenger|messaging|sms|mms|slack|discord|teams|gmail|outlook)",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val CHAT_MESSAGE_INPUT_REGEX = Regex(
+            "\\b(?:message|type\\s+a\\s+message|reply|compose|comment|chat|caption)\\b",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val CHAT_SEND_VIEW_ID_REGEX = Regex(
+            "(?::id/send$|:id/send_btn$|:id/btn_send$|:id/send_message_button$|:id/send_button$)",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val CHAT_SEND_BLOCKED_REGEX = Regex(
+            "\\b(?:voice|mic|microphone|audio|video|call|pay|money|attach|camera|emoji|sticker|delete|clear)\\b",
+            RegexOption.IGNORE_CASE
+        )
+
+        internal fun isChatPackage(pkg: String): Boolean =
+            pkg.isNotBlank() && CHAT_PACKAGE_REGEX.containsMatchIn(pkg)
+
+        internal fun isSafeChatSendButton(label: String, desc: String, viewId: String): Boolean {
+            val combined = "$label $desc $viewId".trim()
+            if (combined.isEmpty()) return false
+            if (CHAT_SEND_BLOCKED_REGEX.containsMatchIn(combined)) return false
+            if (CHAT_SEND_VIEW_ID_REGEX.containsMatchIn(viewId.trim())) return true
+            val trimmedLabel = label.trim()
+            val trimmedDesc = desc.trim()
+            return trimmedLabel.equals("Send", ignoreCase = true) ||
+                trimmedDesc.equals("Send", ignoreCase = true) ||
+                trimmedDesc.equals("Send message", ignoreCase = true)
+        }
+
+        internal fun scoreSearchSuggestion(
+            queryText: String,
+            candidateText: String,
+            topY: Int,
+            clickable: Boolean
+        ): Int {
+            val q = queryText.trim().lowercase()
+            val c = candidateText.trim().lowercase()
+            if (q.isEmpty() || c.isEmpty() || c.length > 140) return Int.MIN_VALUE
+            if (UNSAFE_SUBMIT_KEY_REGEX.containsMatchIn(c)) return Int.MIN_VALUE
+            var score = when {
+                c == q -> 300
+                c.startsWith(q) -> 220
+                c.contains(q) -> 160
+                else -> return Int.MIN_VALUE
+            }
+            if (clickable) score += 25
+            // Prefer suggestions higher up (immediately below the search bar)
+            score -= (topY / 30).coerceIn(0, 80)
+            return score
         }
     }
 }

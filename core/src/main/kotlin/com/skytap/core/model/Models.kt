@@ -290,7 +290,8 @@ data class SkyTapConfig(
     val showGuideDrawings: Boolean = true,
     val themeMode: String = "system",
     val orbEdge: String = "left",
-    val orbYFraction: Float = 0.28f
+    val orbYFraction: Float = 0.28f,
+    val confirmFinalStep: Boolean = false
 ) {
     val providerSpec: ProviderSpec get() = ProviderSpec(providerVendor, model.ifBlank { providerVendor.defaultModel })
 
