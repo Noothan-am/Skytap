@@ -202,6 +202,7 @@ object PromptBuilder {
             - Live web info (weather/news/scores/prices): `open "Google"` or `open "Chrome"` -> `type #N "<query>"` + `enter` -> read screen -> `answer "..."` + `done "..."`.
             - System toggles/info: `quick_settings` or `open "Location Settings"`/`"Wi-Fi Settings"`/`"Bluetooth Settings"`/`"Battery Settings"`/`"Settings"`.
             - Search/Personal/Chat apps (YouTube/WhatsApp/Gmail/Calendar/Clock/Contacts/Notes): `open "<App>"`, `type #N "<query>"` + `enter` (always `enter` after search), inspect/act (chats: `press #N` contact -> type -> Send/`enter`).
+            - If one approach, button, or app fails or doesn't advance the task, DO NOT give up — think of a DIFFERENT way (another button/search query, scroll, `back`, `home`, `quick_settings`, or another app like Google/Chrome/Maps/Settings) and keep going until you achieve the goal.
             - 1-3 steps/turn. End the turn after opening an app, link, or dialog.
             - $untrustedRule
             - NEVER invent passwords/OTPs/payments; let the safety gate confirm.
@@ -220,7 +221,11 @@ object PromptBuilder {
 
     fun buildUserMessage(request: PlannerRequest): String = buildString {
         appendLine("User request: ${request.userGoal}")
-        appendLine("Turn: ${request.turn}/${request.maxTurns} | Mode: ${request.mode.label}")
+        if (request.maxTurns <= 0) {
+            appendLine("Step: ${request.turn} (no turn limit — keep trying different approaches until goal is achieved) | Mode: ${request.mode.label}")
+        } else {
+            appendLine("Turn: ${request.turn}/${request.maxTurns} | Mode: ${request.mode.label}")
+        }
 
         val frame = request.frame
         if (request.coordinateSpace == CoordinateSpace.NORM1000) {

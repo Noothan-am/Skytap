@@ -236,7 +236,8 @@ class AgentLoopEdgeTest {
                     providerVendor = ProviderVendor.OLLAMA,
                     ollamaBaseUrl = server.url("/v1").toString(),
                     mode = AgentMode.DRY_RUN,
-                    maxTurns = 3
+                    maxTurns = 3,
+                    runUntilDone = false
                 )
             ) { events3.add(it) }
 
@@ -272,7 +273,13 @@ class AgentLoopEdgeTest {
             )
             loop.run(
                 "keep going",
-                SkyTapConfig(providerVendor = ProviderVendor.OLLAMA, ollamaBaseUrl = server.url("/v1").toString(), mode = AgentMode.DRY_RUN, maxTurns = 0)
+                SkyTapConfig(
+                    providerVendor = ProviderVendor.OLLAMA,
+                    ollamaBaseUrl = server.url("/v1").toString(),
+                    mode = AgentMode.DRY_RUN,
+                    maxTurns = 0,
+                    runUntilDone = false
+                )
             )
             assertEquals("maxTurns=0 should clamp to 1", 1, server.requestCount)
         }
@@ -296,7 +303,13 @@ class AgentLoopEdgeTest {
             )
             loop.run(
                 "keep going forever",
-                SkyTapConfig(providerVendor = ProviderVendor.OLLAMA, ollamaBaseUrl = server.url("/v1").toString(), mode = AgentMode.DRY_RUN, maxTurns = 30)
+                SkyTapConfig(
+                    providerVendor = ProviderVendor.OLLAMA,
+                    ollamaBaseUrl = server.url("/v1").toString(),
+                    mode = AgentMode.DRY_RUN,
+                    maxTurns = 30,
+                    runUntilDone = false
+                )
             ) { events20.add(it) }
             assertEquals("maxTurns=30 should clamp to 20", 20, server.requestCount)
             assertTrue(events20.any { it is AgentEvent.Completed && it.summary.contains("Reached turn limit (20 turns)") })

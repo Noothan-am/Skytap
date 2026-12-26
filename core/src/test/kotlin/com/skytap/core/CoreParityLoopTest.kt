@@ -1333,5 +1333,95 @@ class CoreParityLoopTest {
         assertTrue(sysPrompt.contains("Wi-Fi Settings"))
         assertTrue(sysPrompt.contains("Bluetooth Settings"))
         assertTrue(sysPrompt.contains("Battery Settings"))
+        assertTrue(sysPrompt.contains("DO NOT give up"))
+        assertTrue(SkyTapConfig().runUntilDone)
+    }
+
+    @Test
+    fun `runUntilDone continues past 20 steps until task achieved and coaches alternate ways on failure`() = runTest {
+        withServer { server ->
+            // 22 distinct steps before done (would have been cut off at 8 or 20 turns previously)
+            for (i in 1..22) {
+                val fraction = String.format(java.util.Locale.US, "%.2f", 0.20 + (i % 5) * 0.10)
+                server.enqueue(MockResponse().setBody(openAiSse("scroll down $fraction\n")))
+            }
+            server.enqueue(MockResponse().setBody(openAiSse("answer \"Found final result\"\ndone \"Achieved goal after 23 steps\"\n")))
+
+            val events = mutableListOf<AgentEvent>()
+            val loop = AgentLoop(
+                observer = object : ScreenObserver {
+                    override suspend fun captureFrame(includeImage: Boolean) = testFrame()
+                    override suspend fun awaitUiSettle(afterTimestampMs: Long, timeoutMs: Long): Boolean = true
+                },
+                executor = object : ActionExecutor {
+                    override suspend fun execute(command: MobileCommand, frame: ScreenFrame, mode: AgentMode) =
+                        ExecutionResult(true, "ok")
+                },
+                confirmHandler = object : ConfirmationHandler {
+                    override suspend fun requestConfirmation(summary: String, reason: String, alwaysAsk: Boolean, timeoutMs: Long) = true
+                },
+                providerFactory = ProviderFactory(ApiKeyLookup { null })
+            )
+
+            // Even with legacy maxTurns = 8 saved in config, runUntilDone = true keeps going until done!
+            loop.run(
+                "find deep item",
+                SkyTapConfig(
+                    providerVendor = ProviderVendor.OLLAMA,
+                    ollamaBaseUrl = server.url("/v1").toString(),
+                    mode = AgentMode.ASSIST,
+                    maxTurns = 8,
+                    runUntilDone = true
+                )
+            ) { events.add(it) }
+
+            assertEquals("Should continue past legacy 8/20 turn caps until done", 23, server.requestCount)
+            assertTrue(events.any { it is AgentEvent.Completed && it.summary == "Achieved goal after 23 steps" })
+            assertTrue(events.any { it is AgentEvent.StateChanged && it.detail == "Step 1" })
+            val firstReq = server.takeRequest().body.readUtf8()
+            assertTrue("Prompt should indicate no turn limit", firstReq.contains("no turn limit"))
+        }
+
+        // Verify failed approach coaches the LLM to try a DIFFERENT way and succeed
+        withServer { server ->
+            server.enqueue(MockResponse().setBody(openAiSse("open \"NonExistentApp\"\n")))
+            server.enqueue(MockResponse().setBody(openAiSse("open \"Chrome\"\ndone \"Used Chrome instead\"\n")))
+
+            val events = mutableListOf<AgentEvent>()
+            val loop = AgentLoop(
+                observer = object : ScreenObserver {
+                    override suspend fun captureFrame(includeImage: Boolean) = testFrame()
+                    override suspend fun awaitUiSettle(afterTimestampMs: Long, timeoutMs: Long): Boolean = true
+                },
+                executor = object : ActionExecutor {
+                    override suspend fun execute(command: MobileCommand, frame: ScreenFrame, mode: AgentMode): ExecutionResult {
+                        return if (command is MobileCommand.OpenTarget && command.target == "NonExistentApp") {
+                            ExecutionResult(false, "App 'NonExistentApp' not found")
+                        } else {
+                            ExecutionResult(true, "Opened Chrome")
+                        }
+                    }
+                },
+                confirmHandler = object : ConfirmationHandler {
+                    override suspend fun requestConfirmation(summary: String, reason: String, alwaysAsk: Boolean, timeoutMs: Long) = true
+                },
+                providerFactory = ProviderFactory(ApiKeyLookup { null })
+            )
+
+            loop.run(
+                "find my location",
+                SkyTapConfig(
+                    providerVendor = ProviderVendor.OLLAMA,
+                    ollamaBaseUrl = server.url("/v1").toString(),
+                    mode = AgentMode.ASSIST,
+                    runUntilDone = true
+                )
+            ) { events.add(it) }
+
+            server.takeRequest()
+            val turn2Body = server.takeRequest().body.readUtf8()
+            assertTrue("Turn 2 must coach LLM to try a DIFFERENT way", turn2Body.contains("Try a DIFFERENT way"))
+            assertTrue(events.any { it is AgentEvent.Completed && it.summary == "Used Chrome instead" })
+        }
     }
 }

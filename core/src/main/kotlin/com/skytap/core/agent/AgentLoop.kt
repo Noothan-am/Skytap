@@ -150,7 +150,12 @@ class AgentLoop(
 
         val gate = SafetyGate(confirmationsEnabled = config.confirmationsEnabled)
         val confirmTimeoutMs = config.confirmTimeoutSec.coerceIn(3, 60) * 1_000L
-        val maxRunMs = config.maxRunSeconds.coerceIn(10, 3_600) * 1_000L
+        val effectiveMaxRunSec = if (config.runUntilDone && config.maxRunSeconds == 120) {
+            600
+        } else {
+            config.maxRunSeconds
+        }
+        val maxRunMs = effectiveMaxRunSec.coerceIn(10, 3_600) * 1_000L
         val runStartMs = clockMs()
         val settleTimeoutMs = settleTimeoutForPace(config.actionPace)
 
@@ -216,19 +221,22 @@ class AgentLoop(
             var totalMutatingExecuted = 0
             var refusalRetried = false
             var sentInRunTurn: Int? = null
-            val maxTurns = config.maxTurns.coerceIn(1, 20)
+            val unlimited = config.runUntilDone
+            val maxTurns = if (unlimited) MAX_UNLIMITED_TURNS else config.maxTurns.coerceIn(1, 20)
+            val promptMaxTurns = if (unlimited) 0 else maxTurns
 
             for (turn in 1..maxTurns) {
                 currentCoroutineContext().ensureActive()
 
                 if (turn > 1 && clockMs() - runStartMs >= maxRunMs) {
-                    val timeoutMsg = "Reached run time limit (${config.maxRunSeconds}s)."
+                    val timeoutMsg = "Reached run time limit (${effectiveMaxRunSec}s)."
                     onEvent(AgentEvent.StateChanged(CompanionState.PAUSED, timeoutMsg))
                     onEvent(AgentEvent.Failed(timeoutMsg, steps))
                     return steps
                 }
 
-                onEvent(AgentEvent.StateChanged(CompanionState.THINKING, "Turn $turn/$maxTurns"))
+                val thinkingLabel = if (unlimited) "Step $turn" else "Turn $turn/$maxTurns"
+                onEvent(AgentEvent.StateChanged(CompanionState.THINKING, thinkingLabel))
 
                 val obsStart = clockMs()
                 val frame = observer.captureFrame(includeImage = config.providerVendor.id != "demo")
@@ -276,7 +284,7 @@ class AgentLoop(
                         frame = frame,
                         mode = effectiveMode,
                         turn = turn,
-                        maxTurns = maxTurns,
+                        maxTurns = promptMaxTurns,
                         history = history.toList(),
                         appNotes = config.notesForPackage(frame.packageName),
                         languageHint = config.sttLanguage,
@@ -451,7 +459,10 @@ class AgentLoop(
                                     if (failedMutating) {
                                         turnMutatingFailed = true
                                         turnStatuses.add("${step.redactedCommand}: failed (${step.message})")
-                                        nextFeedback.add("Command '${step.redactedCommand}' failed: ${step.message}")
+                                        nextFeedback.add(
+                                            "Command '${step.redactedCommand}' failed: ${step.message}. " +
+                                                "Try a DIFFERENT way to achieve the goal (another control, scroll, back, or alternate app like Google/Chrome/Settings)."
+                                        )
                                         stopTurn = true
                                     } else {
                                         if (step.executed) {
@@ -655,7 +666,10 @@ class AgentLoop(
                     uiChanged = observer.awaitUiSettle(lastActionEndMs, settleTimeoutMs)
                     if (!uiChanged) {
                         val lastCmdLabel = turnCommands.lastOrNull() ?: "last action"
-                        nextFeedback.add("No visible screen change after $lastCmdLabel.")
+                        nextFeedback.add(
+                            "No visible screen change after $lastCmdLabel. Try a DIFFERENT approach " +
+                                "(another button/coordinate, scroll, back, quick_settings, or another app like Google/Chrome/Maps/Settings)."
+                        )
                     }
                 }
 
@@ -667,7 +681,7 @@ class AgentLoop(
                         if (repeatStreak == 1) {
                             nextFeedback.add(
                                 "You repeated the exact same actions as last turn (${turnCommands.joinToString("; ")}) " +
-                                    "without progress. Try something different or explain what is blocking you; repeating again will stop."
+                                    "without progress. Switch to a completely DIFFERENT way or app (e.g. Chrome/Google search, Maps, Settings, or home) to achieve the goal; repeating again will stop."
                             )
                         }
                     } else {
@@ -1042,6 +1056,7 @@ class AgentLoop(
 
     companion object {
         const val MAX_NOTES = 8
+        const val MAX_UNLIMITED_TURNS = 100
         const val STUCK_ABORT_MESSAGE = "Stopped: actions repeated without progress"
         const val CAPABILITY_REFUSAL_COACHING =
             "You ARE controlling the user's Android phone — do NOT say you lack access. " +

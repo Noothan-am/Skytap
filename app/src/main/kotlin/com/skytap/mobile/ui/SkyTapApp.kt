@@ -1638,6 +1638,22 @@ private fun SettingsTab(
                 )
 
                 SettingToggleRow(
+                    title = "Run until task is achieved",
+                    subtitle = "No fixed 8-turn cutoff — keeps trying different ways until done (tap STOP or Vol Up+Down anytime)",
+                    checked = cfg.runUntilDone,
+                    onCheckedChange = { v -> controller.updateConfig { it.copy(runUntilDone = v) } }
+                )
+
+                if (!cfg.runUntilDone) {
+                    ChipSelectorRow(
+                        label = "Max turns per task",
+                        options = listOf(8 to "8", 12 to "12", 20 to "20"),
+                        selected = cfg.maxTurns,
+                        onSelect = { limit -> controller.updateConfig { it.copy(maxTurns = limit) } }
+                    )
+                }
+
+                SettingToggleRow(
                     title = stringResource(R.string.settings_show_guide_drawings),
                     subtitle = "Render circles, step badges, arrows, and callout highlights over apps",
                     checked = cfg.showGuideDrawings,
