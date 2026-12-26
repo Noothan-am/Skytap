@@ -212,7 +212,7 @@ enum class ProviderVendor(
     OLLAMA(
         id = "ollama",
         displayName = "Local / LAN Ollama",
-        defaultModel = "qwen2.5vl:7b",
+        defaultModel = "qwen3.5:4b",
         defaultBaseUrl = "http://127.0.0.1:11434/v1",
         requiresKey = false
     ),

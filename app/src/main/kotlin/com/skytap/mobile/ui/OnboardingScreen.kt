@@ -242,14 +242,34 @@ fun OnboardingScreen(
                 isTesting = isTestingConnection,
                 connectionResult = connectionResult,
                 onSelectVendor = { vendor ->
-                    selectedVendor = vendor
-                    connectionResult = null
-                    controller?.updateConfig {
-                        it.copy(providerVendor = vendor, model = vendor.defaultModel)
+                    if (selectedVendor != vendor) {
+                        selectedVendor = vendor
+                        connectionResult = null
+                        controller?.updateConfig {
+                            it.copy(providerVendor = vendor, model = vendor.defaultModel)
+                        }
                     }
                 },
-                onModelChange = { modelInput = it },
-                onBaseUrlChange = { baseUrlInput = it },
+                onModelChange = { value ->
+                    modelInput = value
+                    val trimmed = value.trim()
+                    if (trimmed.isNotEmpty()) {
+                        controller?.updateConfig {
+                            it.copy(providerVendor = selectedVendor, model = trimmed)
+                        }
+                    }
+                },
+                onBaseUrlChange = { value ->
+                    baseUrlInput = value
+                    val trimmed = value.trim()
+                    controller?.updateConfig { cur ->
+                        when (selectedVendor) {
+                            ProviderVendor.OLLAMA -> cur.copy(providerVendor = selectedVendor, ollamaBaseUrl = trimmed)
+                            ProviderVendor.OPENAI_COMPATIBLE -> cur.copy(providerVendor = selectedVendor, customBaseUrl = trimmed)
+                            else -> cur
+                        }
+                    }
+                },
                 onApiKeyChange = { apiKeyInput = it },
                 onCheckAndSave = {
                     val activeController = controller ?: return@OnboardingModelStep
@@ -264,6 +284,12 @@ fun OnboardingScreen(
                         withUrl.copy(providerVendor = selectedVendor, model = trimmedModel)
                     }
                     val trimmedKey = apiKeyInput.trim()
+                    // Always save the user's chosen model & URL immediately even if the server isn't reachable yet
+                    activeController.updateConfig { candidate }
+                    if (trimmedKey.isNotEmpty()) {
+                        activeController.saveApiKey(selectedVendor, trimmedKey)
+                        apiKeyInput = ""
+                    }
                     isTestingConnection = true
                     connectionResult = null
                     scope.launch {
@@ -274,15 +300,10 @@ fun OnboardingScreen(
                         isTestingConnection = false
                         result.fold(
                             onSuccess = { msg ->
-                                activeController.updateConfig { candidate }
-                                if (trimmedKey.isNotEmpty()) {
-                                    activeController.saveApiKey(selectedVendor, trimmedKey)
-                                    apiKeyInput = ""
-                                }
                                 connectionResult = true to (msg.ifBlank { "Connected to ${selectedVendor.displayName}" })
                             },
                             onFailure = { err ->
-                                connectionResult = false to (err.message?.take(160) ?: "Connection check failed")
+                                connectionResult = false to (err.message?.take(260) ?: "Connection check failed")
                             }
                         )
                     }
@@ -725,9 +746,27 @@ private fun OnboardingModelStep(
                     value = modelInput,
                     onValueChange = onModelChange,
                     label = { Text("Model ID") },
+                    placeholder = { Text(selectedVendor.defaultModel) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
+
+                if (selectedVendor == ProviderVendor.OLLAMA) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf("qwen3.5:4b", "qwen2.5vl:7b", "qwen3-vl:8b").forEach { preset ->
+                            FilterChip(
+                                selected = modelInput.trim().equals(preset, ignoreCase = true),
+                                onClick = { onModelChange(preset) },
+                                label = { Text(preset, fontSize = 11.sp) }
+                            )
+                        }
+                    }
+                }
 
                 if (selectedVendor == ProviderVendor.OLLAMA || selectedVendor == ProviderVendor.OPENAI_COMPATIBLE) {
                     OutlinedTextField(
@@ -736,7 +775,7 @@ private fun OnboardingModelStep(
                         label = { Text("Server Base URL") },
                         supportingText = {
                             Text(
-                                "Use http://127.0.0.1:11434/v1 for local Ollama or HTTPS for LAN.",
+                                "Use http://127.0.0.1:11434/v1 (Termux or adb reverse) or your PC's Wi-Fi IP like http://192.168.1.5:11434/v1 (with OLLAMA_HOST=0.0.0.0).",
                                 fontSize = 11.sp
                             )
                         },

@@ -955,4 +955,58 @@ class CoreParityLoopTest {
             assertTrue(failEvents.any { it is AgentEvent.Failed && it.reason.contains("HTTP 401") })
         }
     }
+
+    @Test
+    fun `ollama defaults to qwen3_5 4b, normalizes LAN URLs, enforces public HTTPS, and lists models`() = runTest {
+        assertEquals("qwen3.5:4b", ProviderVendor.OLLAMA.defaultModel)
+        assertEquals(CoordinateSpace.NORM1000, modelCoordinateSpace(ProviderVendor.OLLAMA.defaultModel))
+
+        assertEquals(
+            "http://192.168.1.5:11434/v1",
+            ProviderFactory.normalizeBaseUrl("192.168.1.5:11434", ProviderVendor.OLLAMA)
+        )
+        assertEquals(
+            "http://192.168.1.5:11434/v1",
+            ProviderFactory.normalizeBaseUrl("http://192.168.1.5:11434/", ProviderVendor.OLLAMA)
+        )
+        assertEquals(
+            "http://192.168.1.5:11434/v1",
+            ProviderFactory.normalizeBaseUrl("http://192.168.1.5:11434/v1", ProviderVendor.OLLAMA)
+        )
+
+        // Private LAN HTTP allowed for Ollama; public HTTP rejected
+        ProviderFactory.validateBaseUrl("http://192.168.1.5:11434/v1", ProviderVendor.OLLAMA)
+        ProviderFactory.validateBaseUrl("http://10.0.0.12:11434/v1", ProviderVendor.OLLAMA)
+        val publicHttpErr = runCatching {
+            ProviderFactory.validateBaseUrl("http://example.com/v1", ProviderVendor.OLLAMA)
+        }.exceptionOrNull()
+        assertTrue(publicHttpErr is ProviderException)
+
+        MockWebServer().use { server ->
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody("""{"data":[{"id":"qwen3.5:4b"},{"id":"qwen2.5vl:7b"}]}""")
+            )
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody("""{"data":[{"id":"qwen3.5:4b"},{"id":"qwen2.5vl:7b"}]}""")
+            )
+            server.start()
+            val factory = ProviderFactory(ApiKeyLookup { null })
+            val cfg = SkyTapConfig(
+                providerVendor = ProviderVendor.OLLAMA,
+                model = "qwen3.5:4b",
+                ollamaBaseUrl = server.url("/").toString()
+            )
+            val pingRes = factory.ping(cfg)
+            assertTrue(pingRes.isSuccess)
+            assertTrue(pingRes.getOrThrow().contains("qwen3.5:4b ready"))
+
+            val listRes = factory.listModels(cfg)
+            assertTrue(listRes.isSuccess)
+            assertEquals(listOf("qwen3.5:4b", "qwen2.5vl:7b"), listRes.getOrThrow())
+        }
+    }
 }

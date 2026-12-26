@@ -1025,11 +1025,14 @@ private fun SettingsTab(
     val colors = MaterialTheme.colorScheme
     val cfg = uiState.config
 
-    var modelInput by remember(cfg.providerVendor, cfg.model) { mutableStateOf(cfg.model) }
+    var modelInput by remember(cfg.providerVendor) {
+        mutableStateOf(cfg.model.ifBlank { cfg.providerVendor.defaultModel })
+    }
     var apiKeyInput by remember(cfg.providerVendor) { mutableStateOf("") }
     var baseUrlInput by remember(cfg.providerVendor) { mutableStateOf(cfg.baseUrlFor(cfg.providerVendor)) }
     var isTestingProvider by remember(cfg.providerVendor) { mutableStateOf(false) }
     var providerTestResult by remember(cfg.providerVendor) { mutableStateOf<Pair<Boolean, String>?>(null) }
+    var discoveredOllamaModels by remember(cfg.providerVendor) { mutableStateOf<List<String>>(emptyList()) }
 
     var sttLangInput by remember(cfg.sttLanguage) { mutableStateOf(cfg.sttLanguage) }
     var voiceDropdownExpanded by remember { mutableStateOf(false) }
@@ -1150,9 +1153,11 @@ private fun SettingsTab(
                         FilterChip(
                             selected = cfg.providerVendor == vendor,
                             onClick = {
-                                providerTestResult = null
-                                controller.updateConfig {
-                                    it.copy(providerVendor = vendor, model = vendor.defaultModel)
+                                if (cfg.providerVendor != vendor) {
+                                    providerTestResult = null
+                                    controller.updateConfig {
+                                        it.copy(providerVendor = vendor, model = vendor.defaultModel)
+                                    }
                                 }
                             },
                             label = { Text(vendor.displayName, fontSize = 12.sp) }
@@ -1163,20 +1168,60 @@ private fun SettingsTab(
                 if (cfg.providerVendor != ProviderVendor.DEMO) {
                     OutlinedTextField(
                         value = modelInput,
-                        onValueChange = { modelInput = it },
+                        onValueChange = { value ->
+                            modelInput = value
+                            val trimmed = value.trim()
+                            if (trimmed.isNotEmpty()) {
+                                controller.updateConfig { it.copy(model = trimmed) }
+                            }
+                        },
                         label = { Text("Model ID") },
+                        placeholder = { Text(cfg.providerVendor.defaultModel) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
 
+                    if (cfg.providerVendor == ProviderVendor.OLLAMA) {
+                        val quickModels = remember(discoveredOllamaModels) {
+                            (discoveredOllamaModels + listOf("qwen3.5:4b", "qwen2.5vl:7b", "qwen3-vl:8b")).distinct()
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            quickModels.forEach { preset ->
+                                FilterChip(
+                                    selected = modelInput.trim().equals(preset, ignoreCase = true),
+                                    onClick = {
+                                        modelInput = preset
+                                        controller.updateConfig { it.copy(model = preset) }
+                                    },
+                                    label = { Text(preset, fontSize = 11.sp) }
+                                )
+                            }
+                        }
+                    }
+
                     if (cfg.providerVendor == ProviderVendor.OLLAMA || cfg.providerVendor == ProviderVendor.OPENAI_COMPATIBLE) {
                         OutlinedTextField(
                             value = baseUrlInput,
-                            onValueChange = { baseUrlInput = it },
-                            label = { Text("Server Base URL (HTTPS or http://127.0.0.1:11434/v1)") },
+                            onValueChange = { value ->
+                                baseUrlInput = value
+                                val trimmed = value.trim()
+                                controller.updateConfig { cur ->
+                                    when (cfg.providerVendor) {
+                                        ProviderVendor.OLLAMA -> cur.copy(ollamaBaseUrl = trimmed)
+                                        ProviderVendor.OPENAI_COMPATIBLE -> cur.copy(customBaseUrl = trimmed)
+                                        else -> cur
+                                    }
+                                }
+                            },
+                            label = { Text("Server Base URL (e.g. http://192.168.x.x:11434/v1)") },
                             supportingText = {
                                 Text(
-                                    "Cleartext HTTP is restricted to 127.0.0.1/localhost (e.g. adb reverse tcp:11434 tcp:11434). Use HTTPS for LAN servers.",
+                                    "Use http://127.0.0.1:11434/v1 for Termux or USB (adb reverse tcp:11434 tcp:11434), or your PC's Wi-Fi IP like http://192.168.1.5:11434/v1 (start Ollama with OLLAMA_HOST=0.0.0.0).",
                                     fontSize = 11.sp
                                 )
                             },
@@ -1211,18 +1256,23 @@ private fun SettingsTab(
                     ) {
                         Button(
                             onClick = {
+                                val savedModel = modelInput.trim().ifBlank { cfg.providerVendor.defaultModel }
+                                val savedUrl = baseUrlInput.trim().ifBlank { cfg.providerVendor.defaultBaseUrl }
+                                modelInput = savedModel
+                                baseUrlInput = savedUrl
                                 controller.updateConfig { cur ->
                                     val updatedBase = when (cfg.providerVendor) {
-                                        ProviderVendor.OLLAMA -> cur.copy(ollamaBaseUrl = baseUrlInput.trim())
-                                        ProviderVendor.OPENAI_COMPATIBLE -> cur.copy(customBaseUrl = baseUrlInput.trim())
+                                        ProviderVendor.OLLAMA -> cur.copy(ollamaBaseUrl = savedUrl)
+                                        ProviderVendor.OPENAI_COMPATIBLE -> cur.copy(customBaseUrl = savedUrl)
                                         else -> cur
                                     }
-                                    updatedBase.copy(model = modelInput.trim().ifBlank { cfg.providerVendor.defaultModel })
+                                    updatedBase.copy(model = savedModel)
                                 }
                                 if (apiKeyInput.isNotBlank()) {
                                     controller.saveApiKey(cfg.providerVendor, apiKeyInput)
                                     apiKeyInput = ""
                                 }
+                                providerTestResult = true to "Saved ${cfg.providerVendor.id}:$savedModel"
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = colors.primary)
                         ) {
@@ -1232,15 +1282,19 @@ private fun SettingsTab(
                         OutlinedButton(
                             onClick = {
                                 val trimmedModel = modelInput.trim().ifBlank { cfg.providerVendor.defaultModel }
-                                val trimmedUrl = baseUrlInput.trim()
+                                val trimmedUrl = baseUrlInput.trim().ifBlank { cfg.providerVendor.defaultBaseUrl }
+                                modelInput = trimmedModel
+                                baseUrlInput = trimmedUrl
                                 val candidate = cfg.let { cur ->
                                     val withUrl = when (cur.providerVendor) {
-                                        ProviderVendor.OLLAMA -> cur.copy(ollamaBaseUrl = trimmedUrl.ifBlank { cur.providerVendor.defaultBaseUrl })
-                                        ProviderVendor.OPENAI_COMPATIBLE -> cur.copy(customBaseUrl = trimmedUrl.ifBlank { cur.providerVendor.defaultBaseUrl })
+                                        ProviderVendor.OLLAMA -> cur.copy(ollamaBaseUrl = trimmedUrl)
+                                        ProviderVendor.OPENAI_COMPATIBLE -> cur.copy(customBaseUrl = trimmedUrl)
                                         else -> cur
                                     }
                                     withUrl.copy(model = trimmedModel)
                                 }
+                                // Persist edits immediately before testing
+                                controller.updateConfig { candidate }
                                 val trimmedKey = apiKeyInput.trim()
                                 isTestingProvider = true
                                 providerTestResult = null
@@ -1249,10 +1303,18 @@ private fun SettingsTab(
                                         config = candidate,
                                         apiKeyOverride = trimmedKey.ifBlank { null }
                                     )
+                                    if (result.isSuccess && candidate.providerVendor == ProviderVendor.OLLAMA) {
+                                        controller.fetchAvailableModels(
+                                            config = candidate,
+                                            apiKeyOverride = trimmedKey.ifBlank { null }
+                                        ).onSuccess { models ->
+                                            if (models.isNotEmpty()) discoveredOllamaModels = models
+                                        }
+                                    }
                                     isTestingProvider = false
                                     providerTestResult = result.fold(
                                         onSuccess = { msg -> true to (msg.ifBlank { "Connection verified" }) },
-                                        onFailure = { err -> false to (err.message?.take(160) ?: "Connection failed") }
+                                        onFailure = { err -> false to (err.message?.take(280) ?: "Connection failed") }
                                     )
                                 }
                             },

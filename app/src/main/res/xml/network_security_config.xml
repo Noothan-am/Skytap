@@ -1,10 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <!-- HTTPS everywhere by default; allow cleartext only for local loopback / LAN Ollama servers -->
-    <base-config cleartextTrafficPermitted="false" />
-    <domain-config cleartextTrafficPermitted="true">
-        <domain includeSubdomains="false">127.0.0.1</domain>
-        <domain includeSubdomains="false">localhost</domain>
-        <domain includeSubdomains="false">10.0.2.2</domain>
-    </domain-config>
+    <!--
+      Android XML domain-config does not support CIDR ranges (192.168.x.x / 10.x.x.x) for Wi-Fi LAN Ollama.
+      Cloud providers (Gemini, OpenAI, Anthropic, OpenRouter) and all public hosts strictly enforce HTTPS
+      in ProviderFactory.validateBaseUrl().
+    -->
+    <base-config cleartextTrafficPermitted="true" />
 </network-security-config>

@@ -149,7 +149,8 @@ class OpenAiStreamProvider(
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
                 val rawMessage = e.message ?: e::class.simpleName.orEmpty()
-                val safeMsg = Redactor.scrubError("$vendorId stream error: $rawMessage", knownKeys)
+                val hint = if (vendorId == "ollama") ProviderFactory.ollamaConnectHint(baseUrl, e) else ""
+                val safeMsg = Redactor.scrubError("$vendorId stream error: $rawMessage$hint", knownKeys)
                 val safeCause = if (Redactor.scrubError(rawMessage, knownKeys) == rawMessage) e else null
                 throw ProviderException(
                     message = safeMsg,

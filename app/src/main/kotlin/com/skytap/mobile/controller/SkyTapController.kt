@@ -523,6 +523,11 @@ class SkyTapController(private val context: Context) {
         apiKeyOverride: String? = null
     ): Result<String> = providerFactory.ping(config, apiKeyOverride.orEmpty())
 
+    suspend fun fetchAvailableModels(
+        config: SkyTapConfig,
+        apiKeyOverride: String? = null
+    ): Result<List<String>> = providerFactory.listModels(config, apiKeyOverride.orEmpty())
+
     /**
      * Transitions from DRY_RUN to ASSIST when onboarding is complete, Accessibility is enabled,
      * and a live non-DEMO provider is ready. Returns true if mode switched to ASSIST.
