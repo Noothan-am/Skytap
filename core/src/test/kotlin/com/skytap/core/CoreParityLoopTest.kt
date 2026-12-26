@@ -1009,4 +1009,31 @@ class CoreParityLoopTest {
             assertEquals(listOf("qwen3.5:4b", "qwen2.5vl:7b"), listRes.getOrThrow())
         }
     }
+
+    @Test
+    fun `prompt builder instructs live model to open and type directly and warns when SkyTap is foreground`() {
+        val sysPrompt = PromptBuilder.buildSystemPrompt(AgentMode.ASSIST, coordinateSpace = CoordinateSpace.NORM1000)
+        assertTrue(sysPrompt.contains("NEVER ask the user to open an app, tap a button, or type text for you"))
+        assertTrue(sysPrompt.contains("type #N"))
+
+        val skyTapFrame = ScreenFrame(
+            width = 1080,
+            height = 2400,
+            packageName = "com.skytap.mobile",
+            appLabel = "SkyTap",
+            elements = emptyList()
+        )
+        val userMsg = PromptBuilder.buildUserMessage(
+            PlannerRequest(
+                userGoal = "give me food vlogs",
+                frame = skyTapFrame,
+                mode = AgentMode.ASSIST,
+                turn = 1,
+                maxTurns = 8,
+                coordinateSpace = CoordinateSpace.NORM1000
+            )
+        )
+        assertTrue(userMsg.contains("SkyTap itself is currently in front"))
+        assertTrue(userMsg.contains("do NOT ask the user to type or tap"))
+    }
 }

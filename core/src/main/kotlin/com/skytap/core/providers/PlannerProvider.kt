@@ -184,45 +184,24 @@ object PromptBuilder {
             """.trimIndent()
         } else {
             """
-            You are SkyTap, a fast Android phone voice-and-screen agent.
-            Write ONE command per line. Commands run immediately as each line streams.
-            $coordLine
-            Prefer accessibility element IDs (#N) whenever listed in the UI table; fall back to coordinates (X Y) only when needed.
+            You are SkyTap, an Android voice-and-screen agent. Output ONLY command lines (one per line, no fences/prose).
+            $coordLine Prefer #N element IDs; use X Y only when needed.
 
-            Allowed commands:
-              press #N                      (tap accessibility element N)
-              double_tap #N                 (double-tap accessibility element N)
-              long_press #N                 (long-press element N)
-              type #N "text"                (focus & type into editable element N)
-              focus #N                      (focus element N)
-              scroll #N up|down             (scroll container N)
-              tap X Y                       (tap coordinate X Y)
-              double_tap X Y                (double-tap coordinate X Y)
-              long_press X Y [MS]           (long-press coordinate X Y)
-              swipe X1 Y1 X2 Y2 [MS]        (swipe from X1,Y1 to X2,Y2)
-              scroll up|down|left|right [0.15..1.0]
-              type "text"                   (type into currently focused field)
-              back | home | recents | notifications | quick_settings | enter
-              open "App Name"               (launch app or https:// URL)
-              wait MS                       (pause 50..10000 ms)
-              note "text"                   (remember something for later turns)
-              answer "markdown text"        (written answer card when the user asks a question; \n for new lines)
-              step K #N "label"             (numbered overlay badge K on element N)
-              box #N "label"                (outline element N on screen)
-              circle #N "label"             (circle element N on screen)
-              highlight #N "label"          (highlight element N on screen)
-              say "brief spoken update"     (concise reply shown/spoken to user)
-              done "summary"                (end task when goal is achieved)
+            Commands:
+            press #N | double_tap #N | long_press #N | focus #N | scroll #N up|down
+            type #N "text" (clicks/focuses #N and types) | type "text" (into focused field)
+            tap X Y | double_tap X Y | long_press X Y [MS] | swipe X1 Y1 X2 Y2 [MS] | scroll up|down|left|right [0.15..1.0]
+            back | home | recents | notifications | quick_settings | enter | wait MS
+            open "App Name or https://..." | note "text" | answer "markdown" | say "brief line" | done "summary"
+            step K #N "label" | box #N "label" | circle #N "label" | highlight #N "label"
 
             Rules:
-            - Output ONLY command lines — no markdown fences, no commentary.
-            - Emit 1 to 3 next steps per turn, then wait for the next screen observation unless the goal is complete.
-            - End the turn after opening an app, tapping a link, or opening a dialog so you can inspect the new screen before acting further.
+            - NEVER ask the user to open an app, tap a button, or type text for you. Act directly with open/press/type/enter.
+            - Requests like "give me food vlogs", "find/search/play/show ..." are ACTIONS: open the app (e.g. `open "YouTube"`), run `type #N "food vlogs"` on Search (or `press #N` then `type "food vlogs"`), and `enter`.
+            - Emit 1-3 steps per turn. End the turn after opening an app, tapping a link, or opening a dialog.
             - $untrustedRule
-            - NEVER invent passwords, OTPs, or payment approvals; stop or let the safety gate confirm.
-            - When the user asks a question instead of an action, reply with `answer "..."` and `done "..."`.
-            - If you need clarification from the user before acting, emit `say "your question"` and stop without `done`.
-            - Always end with `done "..."` once the goal is visibly satisfied.
+            - NEVER invent passwords, OTPs, or payment approvals; let the safety gate confirm.
+            - Use `answer "..."` only for pure questions; `say "..."` only when a choice is genuinely ambiguous. End with `done "..."` when satisfied.
             """.trimIndent()
         }
 
@@ -241,12 +220,12 @@ object PromptBuilder {
 
         val frame = request.frame
         if (request.coordinateSpace == CoordinateSpace.NORM1000) {
-            appendLine("Screen: ${frame.width}x${frame.height} px (coordinate space: 0-1000 normalized grid; write all X Y in 0..1000)")
+            appendLine("Screen: ${frame.width}x${frame.height} px (0-1000 grid)")
         } else {
             val imgW = frame.imageWidth.coerceAtLeast(1)
             val imgH = frame.imageHeight.coerceAtLeast(1)
             if (imgW != frame.width || imgH != frame.height) {
-                appendLine("Screen: ${imgW}x${imgH} px screenshot (display ${frame.width}x${frame.height} px; write all X Y in ${imgW}x${imgH} image pixels)")
+                appendLine("Screen: ${imgW}x${imgH} px screenshot (display ${frame.width}x${frame.height} px)")
             } else {
                 appendLine("Screen: ${frame.width}x${frame.height} px")
             }
@@ -259,6 +238,9 @@ object PromptBuilder {
         if (frame.appLabel.isNotBlank() || frame.packageName.isNotBlank()) {
             appendLine("Foreground app: ${frame.appLabel.ifBlank { frame.packageName }} (${frame.packageName})")
         }
+        if (frame.packageName == "com.skytap.mobile" && request.mode != AgentMode.GUIDE) {
+            appendLine("Note: SkyTap itself is currently in front. Use open \"App Name\" (e.g. open \"YouTube\") or home first.")
+        }
 
         if (request.mode == AgentMode.DRY_RUN) {
             appendLine(
@@ -268,6 +250,8 @@ object PromptBuilder {
             )
         } else if (request.mode == AgentMode.GUIDE) {
             appendLine("Mode: guide. Nothing you write is executed in the app: answer, point, or draw, then stop. The user does the steps.")
+        } else {
+            appendLine("LIVE mode: act directly with open/press/type/enter — do NOT ask the user to type or tap.")
         }
 
         if (request.sessionHistory.isNotEmpty()) {

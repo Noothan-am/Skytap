@@ -2,6 +2,8 @@ package com.skytap.mobile.service
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Path
@@ -13,6 +15,7 @@ import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import com.skytap.core.agent.ExecutionResult
 import com.skytap.core.commands.MobileCommand
 import com.skytap.core.commands.MobileNavAction
@@ -24,9 +27,12 @@ import com.skytap.core.model.UiElement
 import com.skytap.core.safety.PasswordManagers
 import com.skytap.mobile.SkyTapApplication
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicLong
@@ -133,14 +139,14 @@ class SkyTapAccessibilityService : AccessibilityService() {
         val passwordBounds = mutableListOf<RectPx>()
         var nextId = 1
 
-        val activeRoot = rootInActiveWindow
+        val visibleWindows = runCatching { windows }.getOrNull().orEmpty()
+        val activeRoot = acquireActiveAppRoot(visibleWindows)
         val activeWindowId = activeRoot?.windowId ?: -1
         val activePkg = activeRoot?.packageName?.toString().orEmpty().ifBlank { _foregroundPackage.value }
 
         // Inspect all visible interactive windows (covers split-screen / autofill password managers)
         val extraRoots = mutableListOf<AccessibilityNodeInfo>()
         var passwordMgrPkg: String? = if (PasswordManagers.isPasswordManager(activePkg)) activePkg else null
-        val visibleWindows = runCatching { windows }.getOrNull().orEmpty()
         for (window in visibleWindows) {
             val winRoot = runCatching { window.root }.getOrNull() ?: continue
             val winPkg = winRoot.packageName?.toString().orEmpty()
@@ -444,34 +450,69 @@ class SkyTapAccessibilityService : AccessibilityService() {
                 val target = frame.elementById(command.elementId)
                     ?: return ExecutionResult(false, "Element #${command.elementId} not found")
                 val node = findLiveNode(target, requiredCapability = NodeCapability.EDITABLE)
-                    ?: return ExecutionResult(false, "Could not resolve live input #${command.elementId}")
-                val ok = try {
-                    node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-                    val args = Bundle().apply {
-                        putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, command.text)
+                if (node != null) {
+                    val isNodeEditable = node.isEditable
+                    val isNodePassword = node.isPassword || target.isPassword
+                    if (isNodeEditable) {
+                        val ok = try {
+                            typeIntoLiveNode(node, command.text, allowClipboardFallback = !isNodePassword)
+                        } finally {
+                            recycleIfNeeded(node)
+                        }
+                        if (ok) {
+                            return ExecutionResult(true, "Inserted text into #${command.elementId}")
+                        }
+                    } else {
+                        // Clickable search bar / icon (e.g. YouTube/Chrome/Play Store): click it first to open the real EditText
+                        val clicked = try {
+                            node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                        } finally {
+                            recycleIfNeeded(node)
+                        }
+                        if (!clicked) {
+                            dispatchTapGesture(target.bounds.centerX.toFloat(), target.bounds.centerY.toFloat(), 60L)
+                        }
+                        val openedInput = awaitEditableInputNode(timeoutMs = 1_100L, allowUnfocusedFallback = true)
+                        if (openedInput != null) {
+                            val ok = try {
+                                val allowPaste = !target.isPassword && !openedInput.isPassword
+                                typeIntoLiveNode(openedInput, command.text, allowClipboardFallback = allowPaste)
+                            } finally {
+                                recycleIfNeeded(openedInput)
+                            }
+                            return ExecutionResult(
+                                ok,
+                                if (ok) "Opened #${command.elementId} and inserted text" else "Failed to type after opening #${command.elementId}"
+                            )
+                        }
+                        return ExecutionResult(false, "Tapped #${command.elementId} but no editable input appeared")
                     }
-                    node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-                } finally {
-                    recycleIfNeeded(node)
                 }
-                ExecutionResult(ok, if (ok) "Inserted text into #${command.elementId}" else "ACTION_SET_TEXT failed")
+
+                // Fallback: if the input field is already open/focused after a recent transition, type into it (never auto-pick password)
+                val activeInput = awaitEditableInputNode(timeoutMs = 500L, allowUnfocusedFallback = !target.isPassword)
+                if (activeInput != null) {
+                    val ok = try {
+                        if (activeInput.isPassword && !target.isPassword) {
+                            false
+                        } else {
+                            typeIntoLiveNode(activeInput, command.text, allowClipboardFallback = !target.isPassword && !activeInput.isPassword)
+                        }
+                    } finally {
+                        recycleIfNeeded(activeInput)
+                    }
+                    return ExecutionResult(ok, if (ok) "Inserted text into active input" else "Failed to insert text into #${command.elementId}")
+                }
+                ExecutionResult(false, "Could not resolve live input #${command.elementId}")
             }
 
             is MobileCommand.TypeText -> {
-                val root = rootInActiveWindow
-                val focused = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-                if (focused == null) {
-                    recycleIfNeeded(root)
-                    return ExecutionResult(false, "No focused input field found")
-                }
+                val inputNode = awaitEditableInputNode(timeoutMs = 1_000L, allowUnfocusedFallback = true)
+                    ?: return ExecutionResult(false, "No focused or editable input field found")
                 val ok = try {
-                    val args = Bundle().apply {
-                        putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, command.text)
-                    }
-                    focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                    typeIntoLiveNode(inputNode, command.text, allowClipboardFallback = !inputNode.isPassword)
                 } finally {
-                    recycleIfNeeded(focused)
-                    recycleIfNeeded(root)
+                    recycleIfNeeded(inputNode)
                 }
                 ExecutionResult(ok, if (ok) "Inserted text into focused field" else "Failed to set text on focused field")
             }
@@ -504,20 +545,7 @@ class SkyTapAccessibilityService : AccessibilityService() {
                     MobileNavAction.RECENTS -> performGlobalAction(GLOBAL_ACTION_RECENTS)
                     MobileNavAction.NOTIFICATIONS -> performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
                     MobileNavAction.QUICK_SETTINGS -> performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
-                    MobileNavAction.ENTER -> {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                            val root = rootInActiveWindow
-                            val focused = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-                            try {
-                                focused?.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id) ?: false
-                            } finally {
-                                recycleIfNeeded(focused)
-                                recycleIfNeeded(root)
-                            }
-                        } else {
-                            false
-                        }
-                    }
+                    MobileNavAction.ENTER -> performImeEnter()
                 }
                 ExecutionResult(ok, if (ok) "Performed ${command.action.name.lowercase()}" else "Nav action failed")
             }
@@ -543,7 +571,371 @@ class SkyTapAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun launchAppOrUrl(target: String): ExecutionResult {
+    private fun acquireActiveAppRoot(
+        visibleWindows: List<AccessibilityWindowInfo> = runCatching { windows }.getOrNull().orEmpty()
+    ): AccessibilityNodeInfo? {
+        val active = rootInActiveWindow
+        val activePkg = active?.packageName?.toString().orEmpty()
+        val activeWinType = active?.let { root ->
+            visibleWindows.firstOrNull { it.id == root.windowId }?.type
+        }
+        val activeIsNonApp = activeWinType != null && activeWinType != AccessibilityWindowInfo.TYPE_APPLICATION
+        val activeIsOwnOverlay = activePkg == packageName && visibleWindows.any { win ->
+            win.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
+                runCatching { win.root?.packageName?.toString() }.getOrNull() != packageName
+        }
+
+        if (active != null && !activeIsNonApp && !activeIsOwnOverlay) {
+            return active
+        }
+
+        // Prefer the topmost visible TYPE_APPLICATION window belonging to the target app
+        val appWindows = visibleWindows
+            .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+            .sortedByDescending { it.layer }
+
+        for (win in appWindows) {
+            val root = runCatching { win.root }.getOrNull() ?: continue
+            val pkg = root.packageName?.toString().orEmpty()
+            if (pkg.isNotBlank() && pkg != packageName) {
+                recycleIfNeeded(active)
+                return root
+            }
+            recycleIfNeeded(root)
+        }
+
+        if (active != null) return active
+
+        for (win in appWindows) {
+            val root = runCatching { win.root }.getOrNull()
+            if (root != null) return root
+        }
+        return null
+    }
+
+    private suspend fun awaitEditableInputNode(
+        timeoutMs: Long = 1_000L,
+        allowUnfocusedFallback: Boolean = true
+    ): AccessibilityNodeInfo? {
+        val deadline = SystemClock.uptimeMillis() + timeoutMs.coerceAtLeast(100L)
+        var elapsed = 0L
+        while (true) {
+            findFocusedInputAcrossAppWindows()?.let { return it }
+            if (allowUnfocusedFallback && elapsed >= 250L) {
+                findBestVisibleEditableNode()?.let { return it }
+            }
+            val now = SystemClock.uptimeMillis()
+            if (now >= deadline) break
+            val step = minOf(100L, deadline - now)
+            delay(step)
+            elapsed += step
+        }
+        return if (allowUnfocusedFallback) findBestVisibleEditableNode() else null
+    }
+
+    private fun findFocusedInputAcrossAppWindows(): AccessibilityNodeInfo? {
+        val visibleWindows = runCatching { windows }.getOrNull().orEmpty()
+        val activeRoot = acquireActiveAppRoot(visibleWindows)
+        if (activeRoot != null) {
+            try {
+                val focused = activeRoot.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                if (focused != null && focused.packageName?.toString() != packageName) {
+                    return focused
+                }
+                recycleIfNeeded(focused)
+            } finally {
+                recycleIfNeeded(activeRoot)
+            }
+        }
+
+        val appWindows = visibleWindows
+            .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+            .sortedByDescending { it.layer }
+        for (win in appWindows) {
+            val root = runCatching { win.root }.getOrNull() ?: continue
+            try {
+                val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                if (focused != null && focused.packageName?.toString() != packageName) {
+                    return focused
+                }
+                recycleIfNeeded(focused)
+            } finally {
+                recycleIfNeeded(root)
+            }
+        }
+        return null
+    }
+
+    private fun findBestVisibleEditableNode(): AccessibilityNodeInfo? {
+        val root = acquireActiveAppRoot() ?: return null
+        if (root.packageName?.toString() == packageName) {
+            recycleIfNeeded(root)
+            return null
+        }
+        var bestNode: AccessibilityNodeInfo? = null
+        var bestScore = Int.MIN_VALUE
+        val rect = Rect()
+
+        data class Item(val node: AccessibilityNodeInfo, val depth: Int)
+        val stack = ArrayDeque<Item>()
+        stack.addLast(Item(root, 0))
+        var visited = 0
+
+        while (stack.isNotEmpty() && visited < MAX_SCAN_NODES) {
+            val item = stack.removeLast()
+            val node = item.node
+            visited++
+            var kept = false
+            try {
+                if (!node.isVisibleToUser) continue
+                // Safety invariant: NEVER auto-select a password field without explicit targeting
+                if (node.isEditable && node.isEnabled && !node.isPassword) {
+                    node.getBoundsInScreen(rect)
+                    if (rect.width() >= 10 && rect.height() >= 10) {
+                        var score = 100
+                        if (node.isFocused) score += 200
+                        val hint = node.hintText?.toString().orEmpty()
+                        val desc = node.contentDescription?.toString().orEmpty()
+                        val vid = node.viewIdResourceName?.toString().orEmpty()
+                        val combined = "$hint $desc $vid"
+                        if (SEARCH_INPUT_HINT_REGEX.containsMatchIn(combined)) {
+                            score += 120
+                        }
+                        // Prefer top-of-screen search bars over lower inputs when unfocused
+                        score -= (rect.top / 40).coerceIn(0, 60)
+                        if (score > bestScore) {
+                            recycleIfNeeded(bestNode)
+                            bestNode = node
+                            bestScore = score
+                            kept = true
+                        }
+                    }
+                }
+                if (item.depth < MAX_SEARCH_DEPTH) {
+                    val count = node.childCount
+                    for (i in count - 1 downTo 0) {
+                        val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
+                        stack.addLast(Item(child, item.depth + 1))
+                    }
+                }
+            } finally {
+                if (!kept) recycleIfNeeded(node)
+            }
+        }
+        while (stack.isNotEmpty()) {
+            recycleIfNeeded(stack.removeLast().node)
+        }
+        return bestNode
+    }
+
+    private suspend fun typeIntoLiveNode(
+        node: AccessibilityNodeInfo,
+        text: String,
+        allowClipboardFallback: Boolean
+    ): Boolean {
+        if (!node.isFocused) {
+            node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            delay(80L)
+        }
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        }
+        if (node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+            return true
+        }
+        // Retry once after tapping the node's bounds directly (activates custom EditTexts/WebViews)
+        val rect = Rect()
+        node.getBoundsInScreen(rect)
+        if (rect.width() > 4 && rect.height() > 4) {
+            dispatchTapGesture(rect.centerX().toFloat(), rect.centerY().toFloat(), 50L)
+            delay(140L)
+            node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            if (node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+                return true
+            }
+        }
+        // Safe clipboard paste fallback for non-password custom editors/WebViews
+        if (!allowClipboardFallback || node.isPassword) return false
+        return pasteTextIntoNode(node, text)
+    }
+
+    private suspend fun pasteTextIntoNode(node: AccessibilityNodeInfo, text: String): Boolean {
+        return withContext(Dispatchers.Main) {
+            val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager ?: return@withContext false
+            try {
+                // Select existing text so paste replaces cleanly (matching ACTION_SET_TEXT)
+                val existingLen = node.text?.length ?: 0
+                if (existingLen > 0) {
+                    val selArgs = Bundle().apply {
+                        putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
+                        putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, existingLen)
+                    }
+                    node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
+                }
+                cm.setPrimaryClip(ClipData.newPlainText("skytap_input", text))
+                val pasted = node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                if (pasted) {
+                    delay(60L)
+                }
+                pasted
+            } catch (_: Exception) {
+                false
+            } finally {
+                // Always clear clipboard so user input is never left behind
+                runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        cm.clearPrimaryClip()
+                    } else {
+                        cm.setPrimaryClip(ClipData.newPlainText("", ""))
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun performImeEnter(): Boolean {
+        val focused = awaitEditableInputNode(timeoutMs = 300L, allowUnfocusedFallback = true)
+        if (focused != null) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    if (focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)) {
+                        return true
+                    }
+                }
+            } finally {
+                recycleIfNeeded(focused)
+            }
+        }
+
+        // Fallback 1: Click the soft keyboard's Search / Go / Enter / Done action key
+        if (pressKeyboardImeActionKey()) {
+            return true
+        }
+
+        // Fallback 2: Click an explicit in-app Search submit button (never Send/Pay/Delete)
+        return pressAppSearchSubmitButton()
+    }
+
+    private suspend fun pressKeyboardImeActionKey(): Boolean {
+        val visibleWindows = runCatching { windows }.getOrNull().orEmpty()
+        val imeWindows = visibleWindows.filter { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+        val rect = Rect()
+
+        for (win in imeWindows) {
+            val root = runCatching { win.root }.getOrNull() ?: continue
+            data class Item(val node: AccessibilityNodeInfo, val depth: Int)
+            val stack = ArrayDeque<Item>()
+            stack.addLast(Item(root, 0))
+            var visited = 0
+            var matchedNode: AccessibilityNodeInfo? = null
+
+            while (stack.isNotEmpty() && visited < MAX_SCAN_NODES) {
+                val item = stack.removeLast()
+                val node = item.node
+                visited++
+                var kept = false
+                try {
+                    if (!node.isVisibleToUser) continue
+                    val label = node.text?.toString().orEmpty()
+                    val desc = node.contentDescription?.toString().orEmpty()
+                    val vid = node.viewIdResourceName?.toString().orEmpty()
+                    if (node.isClickable && isSafeImeActionKey(label, desc, vid)) {
+                        matchedNode = node
+                        kept = true
+                        break
+                    }
+                    if (item.depth < MAX_SEARCH_DEPTH) {
+                        val count = node.childCount
+                        for (i in count - 1 downTo 0) {
+                            val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
+                            stack.addLast(Item(child, item.depth + 1))
+                        }
+                    }
+                } finally {
+                    if (!kept) recycleIfNeeded(node)
+                }
+            }
+            while (stack.isNotEmpty()) {
+                recycleIfNeeded(stack.removeLast().node)
+            }
+
+            if (matchedNode != null) {
+                val clicked = try {
+                    matchedNode.getBoundsInScreen(rect)
+                    matchedNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                } finally {
+                    recycleIfNeeded(matchedNode)
+                }
+                if (clicked) return true
+                if (rect.width() > 4 && rect.height() > 4) {
+                    if (dispatchTapGesture(rect.centerX().toFloat(), rect.centerY().toFloat(), 50L)) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    private suspend fun pressAppSearchSubmitButton(): Boolean {
+        val root = acquireActiveAppRoot() ?: return false
+        if (root.packageName?.toString() == packageName) {
+            recycleIfNeeded(root)
+            return false
+        }
+        val rect = Rect()
+        data class Item(val node: AccessibilityNodeInfo, val depth: Int)
+        val stack = ArrayDeque<Item>()
+        stack.addLast(Item(root, 0))
+        var visited = 0
+        var matchedNode: AccessibilityNodeInfo? = null
+
+        while (stack.isNotEmpty() && visited < MAX_SCAN_NODES) {
+            val item = stack.removeLast()
+            val node = item.node
+            visited++
+            var kept = false
+            try {
+                if (!node.isVisibleToUser) continue
+                if (node.isClickable && !node.isEditable && !node.isPassword) {
+                    val label = node.text?.toString().orEmpty()
+                    val desc = node.contentDescription?.toString().orEmpty()
+                    val vid = node.viewIdResourceName?.toString().orEmpty()
+                    if (isSafeSearchSubmitButton(label, desc, vid)) {
+                        matchedNode = node
+                        kept = true
+                        break
+                    }
+                }
+                if (item.depth < MAX_SEARCH_DEPTH) {
+                    val count = node.childCount
+                    for (i in count - 1 downTo 0) {
+                        val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
+                        stack.addLast(Item(child, item.depth + 1))
+                    }
+                }
+            } finally {
+                if (!kept) recycleIfNeeded(node)
+            }
+        }
+        while (stack.isNotEmpty()) {
+            recycleIfNeeded(stack.removeLast().node)
+        }
+
+        if (matchedNode == null) return false
+        val clicked = try {
+            matchedNode.getBoundsInScreen(rect)
+            matchedNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        } finally {
+            recycleIfNeeded(matchedNode)
+        }
+        if (clicked) return true
+        return rect.width() > 4 && rect.height() > 4 &&
+            dispatchTapGesture(rect.centerX().toFloat(), rect.centerY().toFloat(), 50L)
+    }
+
+    private suspend fun launchAppOrUrl(target: String): ExecutionResult {
         val trimmed = target.trim()
         val safeTarget = redactUrlForLog(trimmed)
         return try {
@@ -555,6 +947,7 @@ class SkyTapAccessibilityService : AccessibilityService() {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
                 startActivity(intent)
+                delay(500L)
                 return ExecutionResult(true, "Opened link $safeTarget")
             }
 
@@ -571,11 +964,13 @@ class SkyTapAccessibilityService : AccessibilityService() {
                 it.loadLabel(pm).toString().contains(trimmed, ignoreCase = true)
             }
             if (partial != null) {
-                val launch = pm.getLaunchIntentForPackage(partial.activityInfo.packageName)?.apply {
+                val targetPkg = partial.activityInfo.packageName
+                val launch = pm.getLaunchIntentForPackage(targetPkg)?.apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
                 if (launch != null) {
                     startActivity(launch)
+                    awaitAppWindowReady(targetPkg, timeoutMs = 1_800L)
                     return ExecutionResult(true, "Opened ${partial.loadLabel(pm)}")
                 }
             }
@@ -585,11 +980,29 @@ class SkyTapAccessibilityService : AccessibilityService() {
         }
     }
 
+    private suspend fun awaitAppWindowReady(targetPkg: String, timeoutMs: Long) {
+        val deadline = SystemClock.uptimeMillis() + timeoutMs
+        while (SystemClock.uptimeMillis() < deadline) {
+            val root = acquireActiveAppRoot()
+            val ready = try {
+                val pkg = root?.packageName?.toString().orEmpty()
+                pkg.equals(targetPkg, ignoreCase = true) && (root?.childCount ?: 0) > 0
+            } finally {
+                recycleIfNeeded(root)
+            }
+            if (ready) {
+                delay(220L)
+                return
+            }
+            delay(120L)
+        }
+    }
+
     private fun findLiveNode(
         target: UiElement,
         requiredCapability: NodeCapability = NodeCapability.ANY
     ): AccessibilityNodeInfo? {
-        val root = rootInActiveWindow ?: return null
+        val root = acquireActiveAppRoot() ?: return null
         val rect = Rect()
 
         var bestNode: AccessibilityNodeInfo? = null
@@ -889,6 +1302,45 @@ class SkyTapAccessibilityService : AccessibilityService() {
             // Prefer deepest matching leaf when parent wrapper shares identical bounds
             score += depth.coerceAtMost(48) * 3
             return score
+        }
+
+        private val SEARCH_INPUT_HINT_REGEX = Regex(
+            "(?:search|query|find|url|address|omnibox)",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val IME_ACTION_KEY_REGEX = Regex(
+            "(?:\\b(?:search|go|enter|done|next|return)\\b|key_pos_ime_action|ime_action|action_key)",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val UNSAFE_SUBMIT_KEY_REGEX = Regex(
+            "\\b(?:send|pay|buy|order|purchase|delete|remove|uninstall|post|publish|voice|mic|microphone|clear|close|cancel|back)\\b",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val APP_SEARCH_SUBMIT_VIEW_ID_REGEX = Regex(
+            "(?:search_go_btn|search_submit|search_button|search_mag_icon|btn_search|submit_search)",
+            RegexOption.IGNORE_CASE
+        )
+
+        internal fun isSafeImeActionKey(label: String, desc: String, viewId: String): Boolean {
+            val combined = "$label $desc $viewId".trim()
+            if (combined.isEmpty()) return false
+            if (UNSAFE_SUBMIT_KEY_REGEX.containsMatchIn(combined)) return false
+            return IME_ACTION_KEY_REGEX.containsMatchIn(combined)
+        }
+
+        internal fun isSafeSearchSubmitButton(label: String, desc: String, viewId: String): Boolean {
+            val combined = "$label $desc $viewId".trim()
+            if (combined.isEmpty()) return false
+            if (UNSAFE_SUBMIT_KEY_REGEX.containsMatchIn(combined)) return false
+            if (APP_SEARCH_SUBMIT_VIEW_ID_REGEX.containsMatchIn(viewId)) return true
+            val trimmedLabel = label.trim()
+            val trimmedDesc = desc.trim()
+            return trimmedLabel.equals("Search", ignoreCase = true) ||
+                trimmedDesc.equals("Search", ignoreCase = true) ||
+                trimmedDesc.equals("Submit search", ignoreCase = true)
         }
     }
 }

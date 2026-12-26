@@ -527,6 +527,22 @@ class AppLayerUnitTest {
         assertEquals(180L, SkyTapController.quietWindowForPace("normal"))
         assertEquals(100L, SkyTapController.quietWindowForPace("fast"))
     }
+
+    @Test
+    fun accessibilityImeAndSearchSubmitMatchers_allowSearchAndRejectRiskyButtons() {
+        assertTrue(SkyTapAccessibilityService.isSafeImeActionKey("", "Search", "com.google.android.inputmethod.latin:id/key_pos_ime_action"))
+        assertTrue(SkyTapAccessibilityService.isSafeImeActionKey("Go", "", ""))
+        assertTrue(SkyTapAccessibilityService.isSafeImeActionKey("", "Enter", ""))
+        assertFalse(SkyTapAccessibilityService.isSafeImeActionKey("Send", "Send message", ""))
+        assertFalse(SkyTapAccessibilityService.isSafeImeActionKey("Pay", "", ""))
+        assertFalse(SkyTapAccessibilityService.isSafeImeActionKey("Delete", "", ""))
+
+        assertTrue(SkyTapAccessibilityService.isSafeSearchSubmitButton("", "Search", "com.google.android.youtube:id/search_go_btn"))
+        assertTrue(SkyTapAccessibilityService.isSafeSearchSubmitButton("Search", "", ""))
+        assertFalse(SkyTapAccessibilityService.isSafeSearchSubmitButton("", "Voice search", "com.google.android.youtube:id/voice_search"))
+        assertFalse(SkyTapAccessibilityService.isSafeSearchSubmitButton("", "Clear search query", ""))
+        assertFalse(SkyTapAccessibilityService.isSafeSearchSubmitButton("Send", "", ""))
+    }
 }
 
 

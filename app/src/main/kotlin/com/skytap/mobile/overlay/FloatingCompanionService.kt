@@ -1663,7 +1663,10 @@ class FloatingCompanionService : Service() {
         sheetEditText?.setText("")
         triggerHaptic(HapticCue.CLICK)
         collapseCommandSheet()
-        controller()?.submitCommand(input)
+        // Allow WindowManager to return focus to the underlying app before Turn 1 reads the screen
+        mainHandler.postDelayed({
+            controller()?.submitCommand(input)
+        }, 180L)
     }
 
     private fun bindCommandSheetState(state: SkyTapUiState) {
