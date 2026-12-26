@@ -1145,4 +1145,193 @@ class CoreParityLoopTest {
             assertTrue(events.any { it is AgentEvent.Completed })
         }
     }
+
+    // -------------------------------------------------------------------------
+    // 7. Human-agent prompt recipes & premature capability-refusal auto-recovery
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `isPrematureCapabilityRefusal detects chatbot refusals and ignores real questions or answers`() {
+        // Positive cases
+        assertTrue(AgentLoop.isPrematureCapabilityRefusal("I don't have access to your current location."))
+        assertTrue(AgentLoop.isPrematureCapabilityRefusal("I don\u2019t have access to your GPS or device settings."))
+        assertTrue(AgentLoop.isPrematureCapabilityRefusal("I do not have access to real-time weather."))
+        assertTrue(AgentLoop.isPrematureCapabilityRefusal("Sorry, I cannot access your location right now."))
+        assertTrue(AgentLoop.isPrematureCapabilityRefusal("I can't access live internet information."))
+        assertTrue(AgentLoop.isPrematureCapabilityRefusal("Unable to access device location."))
+        assertTrue(AgentLoop.isPrematureCapabilityRefusal("I have no access to your phone settings."))
+        assertTrue(AgentLoop.isPrematureCapabilityRefusal("I cannot determine your current location."))
+        assertTrue(AgentLoop.isPrematureCapabilityRefusal("I can't determine your location without GPS."))
+        assertTrue(AgentLoop.isPrematureCapabilityRefusal("I don't know your current location."))
+        assertTrue(AgentLoop.isPrematureCapabilityRefusal("I cannot see your location on this device."))
+        assertTrue(AgentLoop.isPrematureCapabilityRefusal("I can't check live cricket scores."))
+        assertTrue(AgentLoop.isPrematureCapabilityRefusal("As an AI, I cannot browse the web."))
+        assertTrue(AgentLoop.isPrematureCapabilityRefusal("As a language model, I have no internet access."))
+        assertTrue(AgentLoop.isPrematureCapabilityRefusal("I cannot enable location services."))
+        assertTrue(AgentLoop.isPrematureCapabilityRefusal("Unable to turn on Wi-Fi automatically."))
+
+        // Negative cases (genuine questions, real answers, empty text)
+        assertFalse(AgentLoop.isPrematureCapabilityRefusal(""))
+        assertFalse(AgentLoop.isPrematureCapabilityRefusal("Which contact should I message?"))
+        assertFalse(AgentLoop.isPrematureCapabilityRefusal("Do you want me to open Google Maps or Chrome?"))
+        assertFalse(AgentLoop.isPrematureCapabilityRefusal("You are in Indiranagar, Bengaluru."))
+        assertFalse(AgentLoop.isPrematureCapabilityRefusal("The current temperature in Bengaluru is 27°C and sunny."))
+        assertFalse(AgentLoop.isPrematureCapabilityRefusal("Please enter your password now"))
+    }
+
+    @Test
+    fun `AgentLoop intercepts premature location refusal injects coaching and completes multi-step human recovery`() = runTest {
+        withServer { server ->
+            // Turn 1: model refuses like a chatbot instead of using the phone
+            server.enqueue(
+                MockResponse().setBody(
+                    openAiSse("answer \"I don't have access to your current location\"\ndone \"Cannot access location\"\n")
+                )
+            )
+            // Turn 2: after coaching, model opens Location Settings
+            server.enqueue(MockResponse().setBody(openAiSse("open \"Location Settings\"\n")))
+            // Turn 3: model opens Google Maps
+            server.enqueue(MockResponse().setBody(openAiSse("open \"Google Maps\"\n")))
+            // Turn 4: model reads address from screen and answers cleanly
+            server.enqueue(
+                MockResponse().setBody(
+                    openAiSse("answer \"Indiranagar, Bengaluru\"\ndone \"Found your location\"\n")
+                )
+            )
+
+            val executed = mutableListOf<MobileCommand>()
+            val events = mutableListOf<AgentEvent>()
+            val loop = AgentLoop(
+                observer = object : ScreenObserver {
+                    override suspend fun captureFrame(includeImage: Boolean) = testFrame()
+                },
+                executor = object : ActionExecutor {
+                    override suspend fun execute(command: MobileCommand, frame: ScreenFrame, mode: AgentMode): ExecutionResult {
+                        executed.add(command)
+                        return ExecutionResult(true, "ok")
+                    }
+                },
+                confirmHandler = object : ConfirmationHandler {
+                    override suspend fun requestConfirmation(summary: String, reason: String, alwaysAsk: Boolean, timeoutMs: Long) = true
+                },
+                providerFactory = ProviderFactory(ApiKeyLookup { null })
+            )
+
+            loop.run(
+                "give my current location",
+                SkyTapConfig(
+                    providerVendor = ProviderVendor.OLLAMA,
+                    ollamaBaseUrl = server.url("/v1").toString(),
+                    mode = AgentMode.ASSIST
+                )
+            ) { events.add(it) }
+
+            assertEquals("Expected 4 turns (1 intercepted refusal + 3 real turns)", 4, server.requestCount)
+            assertEquals(
+                listOf(MobileCommand.OpenTarget("Location Settings"), MobileCommand.OpenTarget("Google Maps")),
+                executed
+            )
+
+            val answerCards = events.filterIsInstance<AgentEvent.AnswerCard>()
+            assertEquals("Refusal AnswerCard must be suppressed; only real answer should emit", 1, answerCards.size)
+            assertEquals("Indiranagar, Bengaluru", answerCards.single().markdown)
+
+            val completed = events.filterIsInstance<AgentEvent.Completed>().single()
+            assertEquals("Found your location", completed.summary)
+
+            // Verify Turn 2 received coaching feedback
+            server.takeRequest()
+            val turn2Body = server.takeRequest().body.readUtf8()
+            assertTrue(
+                "Turn 2 must include capability-refusal coaching feedback: $turn2Body",
+                turn2Body.contains("You ARE controlling the user's Android phone")
+            )
+            assertTrue(turn2Body.contains("Location Settings"))
+            assertTrue(turn2Body.contains("Google Maps"))
+        }
+    }
+
+    @Test
+    fun `AgentLoop does not intercept in GUIDE mode retries at most once and allows post-action honest failure`() = runTest {
+        withServer { server ->
+            val loop = AgentLoop(
+                observer = object : ScreenObserver {
+                    override suspend fun captureFrame(includeImage: Boolean) = testFrame()
+                },
+                executor = object : ActionExecutor {
+                    override suspend fun execute(command: MobileCommand, frame: ScreenFrame, mode: AgentMode) = ExecutionResult(true, "ok")
+                },
+                confirmHandler = object : ConfirmationHandler {
+                    override suspend fun requestConfirmation(summary: String, reason: String, alwaysAsk: Boolean, timeoutMs: Long) = true
+                },
+                providerFactory = ProviderFactory(ApiKeyLookup { null })
+            )
+            val baseCfg = SkyTapConfig(
+                providerVendor = ProviderVendor.OLLAMA,
+                ollamaBaseUrl = server.url("/v1").toString(),
+                mode = AgentMode.ASSIST,
+                maxTurns = 6
+            )
+
+            // 1. GUIDE mode must NOT intercept capability refusals
+            server.enqueue(
+                MockResponse().setBody(openAiSse("answer \"I don't have access to your current location\"\ndone \"Cannot access\"\n"))
+            )
+            val guideEvents = mutableListOf<AgentEvent>()
+            loop.run("where am I?", baseCfg.copy(mode = AgentMode.GUIDE)) { guideEvents.add(it) }
+            assertEquals("GUIDE mode must finish in 1 turn without intercepting", 1, server.requestCount)
+            assertEquals(1, guideEvents.filterIsInstance<AgentEvent.AnswerCard>().size)
+            assertTrue(guideEvents.any { it is AgentEvent.Completed })
+
+            // 2. Retry happens at most ONCE (no infinite loop if model refuses twice)
+            server.enqueue(
+                MockResponse().setBody(openAiSse("answer \"I don't have access to your current location\"\ndone \"Cannot access\"\n"))
+            )
+            server.enqueue(
+                MockResponse().setBody(openAiSse("answer \"I still don't have access to your current location\"\ndone \"Still cannot access\"\n"))
+            )
+            val doubleRefusalEvents = mutableListOf<AgentEvent>()
+            loop.run("where am I?", baseCfg) { doubleRefusalEvents.add(it) }
+            assertEquals("Refusal retry must happen at most once (2 turns total)", 3, server.requestCount)
+            val secondCards = doubleRefusalEvents.filterIsInstance<AgentEvent.AnswerCard>()
+            assertEquals("Only the post-retry answer should emit", 1, secondCards.size)
+            assertTrue(secondCards.single().markdown.contains("still don't have access"))
+            assertTrue(doubleRefusalEvents.any { it is AgentEvent.Completed && it.summary == "Still cannot access" })
+
+            // 3. Plain prose refusal is also intercepted once
+            server.enqueue(MockResponse().setBody(openAiSse("I cannot access your current location.\n")))
+            server.enqueue(MockResponse().setBody(openAiSse("open \"Google Maps\"\n")))
+            server.enqueue(MockResponse().setBody(openAiSse("answer \"Koramangala, Bengaluru\"\ndone \"Found it\"\n")))
+            val proseEvents = mutableListOf<AgentEvent>()
+            loop.run("where am I?", baseCfg) { proseEvents.add(it) }
+            assertEquals(6, server.requestCount)
+            assertTrue(proseEvents.any { it is AgentEvent.AnswerCard && it.markdown == "Koramangala, Bengaluru" })
+
+            // 4. After a mutating command has already executed, an honest failure is NOT intercepted
+            server.enqueue(MockResponse().setBody(openAiSse("open \"Google Maps\"\n")))
+            server.enqueue(
+                MockResponse().setBody(openAiSse("answer \"Unable to access location because GPS is blocked by enterprise policy\"\ndone \"Blocked\"\n"))
+            )
+            val postActionEvents = mutableListOf<AgentEvent>()
+            loop.run("where am I?", baseCfg) { postActionEvents.add(it) }
+            assertEquals("Post-action honest refusal must NOT trigger retry", 8, server.requestCount)
+            assertEquals(1, postActionEvents.filterIsInstance<AgentEvent.AnswerCard>().size)
+            assertTrue(postActionEvents.any { it is AgentEvent.Completed && it.summary == "Blocked" })
+        }
+    }
+
+    @Test
+    fun `PromptBuilder includes human phone recipes anti-refusal rule and default maxTurns is 12`() {
+        assertEquals(12, SkyTapConfig().maxTurns)
+
+        val sysPrompt = PromptBuilder.buildSystemPrompt(AgentMode.ASSIST, coordinateSpace = CoordinateSpace.NORM1000)
+        assertTrue(sysPrompt.contains("NEVER say \"I don't have access"))
+        assertTrue(sysPrompt.contains("Location Settings"))
+        assertTrue(sysPrompt.contains("quick_settings"))
+        assertTrue(sysPrompt.contains("Google Maps"))
+        assertTrue(sysPrompt.contains("Chrome"))
+        assertTrue(sysPrompt.contains("Wi-Fi Settings"))
+        assertTrue(sysPrompt.contains("Bluetooth Settings"))
+        assertTrue(sysPrompt.contains("Battery Settings"))
+    }
 }

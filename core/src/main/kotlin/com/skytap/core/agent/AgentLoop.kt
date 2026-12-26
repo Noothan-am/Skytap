@@ -213,6 +213,8 @@ class AgentLoop(
             var pendingFeedback = emptyList<String>()
             var prevTurnMutating: List<MobileCommand> = emptyList()
             var repeatStreak = 0
+            var totalMutatingExecuted = 0
+            var refusalRetried = false
             var sentInRunTurn: Int? = null
             val maxTurns = config.maxTurns.coerceIn(1, 20)
 
@@ -250,6 +252,7 @@ class AgentLoop(
                 var turnRanMutating = false
                 var turnHasWait = false
                 var turnHasGuideCue = false
+                var turnRefusalIntercepted = false
                 var turnTypedWithoutSubmit = false
                 var turnSubmittedTyping = false
                 var lastSayText: String? = null
@@ -360,6 +363,21 @@ class AgentLoop(
                             null
                         }
 
+                        val refusalText = when (cmd) {
+                            is MobileCommand.Say -> cmd.text
+                            is MobileCommand.Answer -> cmd.text
+                            is MobileCommand.Done -> cmd.summary
+                            else -> null
+                        }
+                        val isRefusalCmd = refusalText != null &&
+                            effectiveMode != AgentMode.GUIDE &&
+                            totalMutatingExecuted == 0 &&
+                            turnMutating.isEmpty() &&
+                            !turnHasWait &&
+                            !refusalRetried &&
+                            turn < maxTurns &&
+                            isPrematureCapabilityRefusal(refusalText)
+
                         val step = runCommand(
                             command = cmd,
                             frame = frame,
@@ -372,6 +390,7 @@ class AgentLoop(
                             obsMs = obsMs,
                             netMs = netMs,
                             infMs = infMs,
+                            suppressReplyEvent = isRefusalCmd,
                             onEvent = onEvent
                         )
                         steps.add(step)
@@ -384,6 +403,13 @@ class AgentLoop(
                         if (deniedOrCancelled) {
                             turnStatuses.add("${step.redactedCommand}: ${step.verdict}")
                             abortedReason = step.message
+                            stopTurn = true
+                            return
+                        }
+
+                        if (isRefusalCmd) {
+                            turnRefusalIntercepted = true
+                            turnStatuses.add("${step.redactedCommand}: intercepted (capability refusal)")
                             stopTurn = true
                             return
                         }
@@ -430,11 +456,13 @@ class AgentLoop(
                                     } else {
                                         if (step.executed) {
                                             turnRanMutating = true
+                                            totalMutatingExecuted++
                                             if (isSendCmd && sentInRunTurn == null) {
                                                 sentInRunTurn = turn
                                             }
                                             turnStatuses.add("${step.redactedCommand}: ok")
                                         } else {
+                                            totalMutatingExecuted++
                                             turnStatuses.add("${step.redactedCommand}: simulated")
                                         }
                                     }
@@ -549,6 +577,15 @@ class AgentLoop(
                     return steps
                 }
 
+                if (turnRefusalIntercepted && turnMutating.isEmpty() && !turnHasWait) {
+                    refusalRetried = true
+                    nextFeedback.add(CAPABILITY_REFUSAL_COACHING)
+                    val turnStatus = turnStatuses.joinToString("; ").ifBlank { "intercepted" }
+                    history.add(TurnHistoryEntry(turn, turnCommands, "intercepted", turnStatus))
+                    pendingFeedback = nextFeedback.toList()
+                    continue
+                }
+
                 if (doneSummary != null) {
                     onEvent(AgentEvent.StateChanged(CompanionState.DONE, doneSummary!!))
                     onEvent(AgentEvent.Completed(doneSummary!!, steps))
@@ -591,6 +628,17 @@ class AgentLoop(
                         continue
                     }
                     val proseFallback = lastParserProse.joinToString(" ").trim()
+                    if (proseFallback.isNotEmpty() &&
+                        effectiveMode != AgentMode.GUIDE &&
+                        totalMutatingExecuted == 0 &&
+                        !refusalRetried &&
+                        turn < maxTurns &&
+                        isPrematureCapabilityRefusal(proseFallback)
+                    ) {
+                        refusalRetried = true
+                        pendingFeedback = listOf(CAPABILITY_REFUSAL_COACHING)
+                        continue
+                    }
                     val summary = proseFallback.ifBlank { "Model returned no executable commands." }
                     onEvent(AgentEvent.StateChanged(CompanionState.DONE, summary))
                     onEvent(AgentEvent.Completed(summary, steps))
@@ -682,6 +730,7 @@ class AgentLoop(
         obsMs: Long,
         netMs: Long,
         infMs: Long,
+        suppressReplyEvent: Boolean = false,
         onEvent: (AgentEvent) -> Unit
     ): RunStepLog {
         val redacted = command.redactedSummary(frame.elements)
@@ -771,28 +820,32 @@ class AgentLoop(
         }
 
         if (command is MobileCommand.Say) {
-            onEvent(AgentEvent.SayReply(command.text))
+            if (!suppressReplyEvent) {
+                onEvent(AgentEvent.SayReply(command.text))
+            }
             return RunStepLog(
                 timestampMs = clockMs(),
                 turn = turn,
                 source = source,
                 redactedCommand = redacted,
-                verdict = "allow",
-                executed = true,
+                verdict = if (suppressReplyEvent) "intercepted" else "allow",
+                executed = !suppressReplyEvent,
                 message = command.text,
                 timing = ActionTiming(obsMs, netMs, infMs, gateMs, 0, obsMs + netMs + infMs + gateMs)
             )
         }
 
         if (command is MobileCommand.Answer) {
-            onEvent(AgentEvent.AnswerCard(command.text))
+            if (!suppressReplyEvent) {
+                onEvent(AgentEvent.AnswerCard(command.text))
+            }
             return RunStepLog(
                 timestampMs = clockMs(),
                 turn = turn,
                 source = source,
                 redactedCommand = redacted,
-                verdict = "allow",
-                executed = true,
+                verdict = if (suppressReplyEvent) "intercepted" else "allow",
+                executed = !suppressReplyEvent,
                 message = Redactor.redactFreeText(command.text).take(200),
                 timing = ActionTiming(obsMs, netMs, infMs, gateMs, 0, obsMs + netMs + infMs + gateMs)
             )
@@ -817,8 +870,8 @@ class AgentLoop(
                 turn = turn,
                 source = source,
                 redactedCommand = redacted,
-                verdict = "allow",
-                executed = true,
+                verdict = if (suppressReplyEvent) "intercepted" else "allow",
+                executed = !suppressReplyEvent,
                 message = command.summary,
                 timing = ActionTiming(obsMs, netMs, infMs, gateMs, 0, obsMs + netMs + infMs + gateMs)
             )
@@ -990,6 +1043,28 @@ class AgentLoop(
     companion object {
         const val MAX_NOTES = 8
         const val STUCK_ABORT_MESSAGE = "Stopped: actions repeated without progress"
+        const val CAPABILITY_REFUSAL_COACHING =
+            "You ARE controlling the user's Android phone — do NOT say you lack access. " +
+                "Act like a human using the phone: open \"Location Settings\" or quick_settings to enable Location if needed, " +
+                "or open \"Google Maps\", \"Google\", \"Chrome\", or \"Settings\" to get the real answer from the screen, then reply."
+
+        private val CAPABILITY_REFUSAL_REGEX = Regex(
+            "(?:don't|do not)\\s+have\\s+(?:access|real-?time\\s+access)|" +
+                "(?:cannot|can't|unable\\s+to)\\s+(?:access|browse|check|enable\\s+location|turn\\s+on|determine\\s+your|see\\s+your\\s+location|get\\s+your\\s+(?:current\\s+)?location)|" +
+                "\\bno\\s+(?:access\\s+to|internet\\s+access|real-?time\\s+access)\\b|" +
+                "(?:don't|do not)\\s+know\\s+your\\s+current\\s+location|" +
+                "\\bas\\s+an\\s+ai\\b|" +
+                "\\bas\\s+a\\s+language\\s+model\\b",
+            RegexOption.IGNORE_CASE
+        )
+
+        fun isPrematureCapabilityRefusal(text: String): Boolean {
+            if (text.isBlank()) return false
+            val normalized = text
+                .replace('\u2019', '\'')
+                .replace('\u2018', '\'')
+            return CAPABILITY_REFUSAL_REGEX.containsMatchIn(normalized)
+        }
 
         private val SEND_CONTROL_REGEX = Regex(
             "(?<![\\p{L}\\p{N}])(?:send|post|publish|tweet|reply|submit|" +

@@ -1,5 +1,7 @@
 package com.skytap.mobile
 
+import android.provider.Settings
+import android.view.accessibility.AccessibilityWindowInfo
 import com.skytap.core.model.ActionTiming
 import com.skytap.core.model.AgentMode
 import com.skytap.core.model.CompanionState
@@ -554,6 +556,175 @@ class AppLayerUnitTest {
         assertTrue(exactScore > partialScore)
         assertTrue(partialScore > 0)
         assertEquals(Int.MIN_VALUE, unrelatedScore)
+    }
+
+    @Test
+    fun resolveSystemSettingsAction_mapsHumanNamesAndRejectsRegularApps() {
+        assertEquals(
+            Settings.ACTION_LOCATION_SOURCE_SETTINGS,
+            SkyTapAccessibilityService.resolveSystemSettingsAction("Location Settings")
+        )
+        assertEquals(
+            Settings.ACTION_LOCATION_SOURCE_SETTINGS,
+            SkyTapAccessibilityService.resolveSystemSettingsAction("  gps  ")
+        )
+        assertEquals(
+            Settings.ACTION_WIFI_SETTINGS,
+            SkyTapAccessibilityService.resolveSystemSettingsAction("Wi-Fi Settings")
+        )
+        assertEquals(
+            Settings.ACTION_WIFI_SETTINGS,
+            SkyTapAccessibilityService.resolveSystemSettingsAction("wifi")
+        )
+        assertEquals(
+            Settings.ACTION_BLUETOOTH_SETTINGS,
+            SkyTapAccessibilityService.resolveSystemSettingsAction("Bluetooth")
+        )
+        assertEquals(
+            Settings.ACTION_BATTERY_SAVER_SETTINGS,
+            SkyTapAccessibilityService.resolveSystemSettingsAction("Battery Settings")
+        )
+        assertEquals(
+            Settings.ACTION_DISPLAY_SETTINGS,
+            SkyTapAccessibilityService.resolveSystemSettingsAction("Brightness Settings")
+        )
+        assertEquals(
+            Settings.ACTION_AIRPLANE_MODE_SETTINGS,
+            SkyTapAccessibilityService.resolveSystemSettingsAction("Airplane Mode")
+        )
+        assertEquals(
+            Settings.ACTION_SETTINGS,
+            SkyTapAccessibilityService.resolveSystemSettingsAction("Settings")
+        )
+        assertEquals(
+            Settings.ACTION_SETTINGS,
+            SkyTapAccessibilityService.resolveSystemSettingsAction("System Settings")
+        )
+        assertNull(SkyTapAccessibilityService.resolveSystemSettingsAction("YouTube"))
+        assertNull(SkyTapAccessibilityService.resolveSystemSettingsAction("Google Maps"))
+        assertNull(SkyTapAccessibilityService.resolveSystemSettingsAction("   "))
+    }
+
+    @Test
+    fun resolveAppAliasCandidates_resolvesCommonAliasesAndPreservesUnknownApps() {
+        val maps = SkyTapAccessibilityService.resolveAppAliasCandidates("Google Maps")
+        assertEquals(listOf("com.google.android.apps.maps", "Maps", "Google Maps"), maps)
+
+        val google = SkyTapAccessibilityService.resolveAppAliasCandidates("Google")
+        assertEquals(
+            listOf("com.google.android.googlequicksearchbox", "Google", "com.android.chrome", "Chrome"),
+            google
+        )
+
+        val browser = SkyTapAccessibilityService.resolveAppAliasCandidates("Browser")
+        assertEquals(
+            listOf("com.android.chrome", "Chrome", "Browser", "Samsung Internet", "Firefox"),
+            browser
+        )
+
+        val whatsapp = SkyTapAccessibilityService.resolveAppAliasCandidates("wa")
+        assertEquals(listOf("com.whatsapp", "com.whatsapp.w4b", "WhatsApp", "wa"), whatsapp)
+
+        val youtube = SkyTapAccessibilityService.resolveAppAliasCandidates("YouTube")
+        assertEquals(listOf("com.google.android.youtube", "YouTube"), youtube)
+
+        val unknown = SkyTapAccessibilityService.resolveAppAliasCandidates("Spotify")
+        assertEquals(listOf("Spotify"), unknown)
+
+        assertTrue(SkyTapAccessibilityService.resolveAppAliasCandidates("   ").isEmpty())
+    }
+
+    @Test
+    fun shouldUseWindowAsActive_acceptsSystemShadesAndDialogsAndRejectsImeAndOverlays() {
+        val ownPkg = "com.skytap.mobile"
+
+        // Reject soft keyboard and accessibility overlays
+        assertFalse(
+            SkyTapAccessibilityService.shouldUseWindowAsActive(
+                windowType = AccessibilityWindowInfo.TYPE_INPUT_METHOD,
+                pkg = "com.google.android.inputmethod.latin",
+                ownPackageName = ownPkg,
+                hasOtherAppWindow = true
+            )
+        )
+        assertFalse(
+            SkyTapAccessibilityService.shouldUseWindowAsActive(
+                windowType = AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY,
+                pkg = ownPkg,
+                ownPackageName = ownPkg,
+                hasOtherAppWindow = true
+            )
+        )
+
+        // Reject SkyTap's own floating overlay when another app is behind it
+        assertFalse(
+            SkyTapAccessibilityService.shouldUseWindowAsActive(
+                windowType = AccessibilityWindowInfo.TYPE_APPLICATION,
+                pkg = ownPkg,
+                ownPackageName = ownPkg,
+                hasOtherAppWindow = true
+            )
+        )
+        // Allow SkyTap itself when no other app window is behind it
+        assertTrue(
+            SkyTapAccessibilityService.shouldUseWindowAsActive(
+                windowType = AccessibilityWindowInfo.TYPE_APPLICATION,
+                pkg = ownPkg,
+                ownPackageName = ownPkg,
+                hasOtherAppWindow = false
+            )
+        )
+
+        // Accept normal foreground apps
+        assertTrue(
+            SkyTapAccessibilityService.shouldUseWindowAsActive(
+                windowType = AccessibilityWindowInfo.TYPE_APPLICATION,
+                pkg = "com.google.android.youtube",
+                ownPackageName = ownPkg,
+                hasOtherAppWindow = true
+            )
+        )
+
+        // Accept TYPE_SYSTEM windows (Quick Settings, Notification Shade, permission dialogs)
+        assertTrue(
+            SkyTapAccessibilityService.shouldUseWindowAsActive(
+                windowType = AccessibilityWindowInfo.TYPE_SYSTEM,
+                pkg = "com.android.systemui",
+                ownPackageName = ownPkg,
+                hasOtherAppWindow = true
+            )
+        )
+        assertTrue(
+            SkyTapAccessibilityService.shouldUseWindowAsActive(
+                windowType = AccessibilityWindowInfo.TYPE_SYSTEM,
+                pkg = "com.google.android.permissioncontroller",
+                ownPackageName = ownPkg,
+                hasOtherAppWindow = true
+            )
+        )
+
+        // Expanded system window detection: Quick Settings shade vs thin status/nav bar
+        assertTrue(
+            SkyTapAccessibilityService.isExpandedSystemWindow(
+                windowType = AccessibilityWindowInfo.TYPE_SYSTEM,
+                boundsHeight = 1200,
+                screenHeight = 2400
+            )
+        )
+        assertFalse(
+            SkyTapAccessibilityService.isExpandedSystemWindow(
+                windowType = AccessibilityWindowInfo.TYPE_SYSTEM,
+                boundsHeight = 96,
+                screenHeight = 2400
+            )
+        )
+        assertFalse(
+            SkyTapAccessibilityService.isExpandedSystemWindow(
+                windowType = AccessibilityWindowInfo.TYPE_APPLICATION,
+                boundsHeight = 2400,
+                screenHeight = 2400
+            )
+        )
     }
 }
 

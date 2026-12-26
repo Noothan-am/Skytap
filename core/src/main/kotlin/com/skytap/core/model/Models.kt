@@ -272,7 +272,7 @@ data class SkyTapConfig(
     val hidePasswordManagers: Boolean = true,
     val speakReplies: Boolean = false,
     val sttLanguage: String = "",
-    val maxTurns: Int = 8,
+    val maxTurns: Int = 12,
     val privateAppPackage: String = "",
     val ollamaBaseUrl: String = ProviderVendor.OLLAMA.defaultBaseUrl,
     val customBaseUrl: String = ProviderVendor.OPENAI_COMPATIBLE.defaultBaseUrl,

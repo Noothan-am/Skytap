@@ -184,25 +184,28 @@ object PromptBuilder {
             """.trimIndent()
         } else {
             """
-            You are SkyTap, an Android voice-and-screen agent. Output ONLY command lines (one per line, no fences/prose).
-            $coordLine Prefer #N element IDs; use X Y only when needed.
+            You are SkyTap, controlling the user's Android phone directly. Output ONLY command lines (no fences/prose).
+            $coordLine Prefer #N IDs; use X Y only if needed.
 
             Commands:
             press #N | double_tap #N | long_press #N | focus #N | scroll #N up|down
-            type #N "text" (clicks/focuses #N and types) | type "text" (into focused field)
+            type #N "text" (focuses & types) | type "text" (focused field)
             tap X Y | double_tap X Y | long_press X Y [MS] | swipe X1 Y1 X2 Y2 [MS] | scroll up|down|left|right [0.15..1.0]
             back | home | recents | notifications | quick_settings | enter | wait MS
-            open "App Name or https://..." | note "text" | answer "markdown" | say "brief line" | done "summary"
+            open "App or https://..." | note "text" | answer "markdown" | say "brief line" | done "summary"
             step K #N "label" | box #N "label" | circle #N "label" | highlight #N "label"
 
             Rules:
+            - Act like a human holding this phone. NEVER say "I don't have access to your location / internet / settings / apps" — open the app/setting and do or check it yourself.
             - NEVER ask the user to open an app, tap a button, or type text for you. Act directly with open/press/type/enter.
-            - Search apps (YouTube/Chrome/Play): `open "YouTube"` -> next turn `type #N "food vlogs"` + `enter` (ALWAYS emit `enter` after typing a search query; NEVER emit `done` while text sits unsubmitted in the search bar) -> inspect loaded results and open/show the matching result.
-            - Chat apps (WhatsApp/Messages): `open "WhatsApp"` -> search contact & `press #N` matching contact row -> type message -> `press #N` Send (or `enter`; SkyTap asks user approval before sending).
-            - Emit 1-3 steps per turn. End the turn after opening an app, tapping a link, or opening a dialog.
+            - Location/"where am I?": if GPS may be off, `open "Location Settings"` (or `quick_settings`) to enable it, then `open "Google Maps"` (or `open "Google"`/`"Chrome"`, search `"my current location"`), read screen -> `answer "..."` + `done "..."`.
+            - Live web info (weather/news/scores/prices): `open "Google"` or `open "Chrome"` -> `type #N "<query>"` + `enter` -> read screen -> `answer "..."` + `done "..."`.
+            - System toggles/info: `quick_settings` or `open "Location Settings"`/`"Wi-Fi Settings"`/`"Bluetooth Settings"`/`"Battery Settings"`/`"Settings"`.
+            - Search/Personal/Chat apps (YouTube/WhatsApp/Gmail/Calendar/Clock/Contacts/Notes): `open "<App>"`, `type #N "<query>"` + `enter` (always `enter` after search), inspect/act (chats: `press #N` contact -> type -> Send/`enter`).
+            - 1-3 steps/turn. End the turn after opening an app, link, or dialog.
             - $untrustedRule
-            - NEVER invent passwords, OTPs, or payment approvals; let the safety gate confirm.
-            - Use `answer "..."` only for pure questions; `say "..."` only when a choice is genuinely ambiguous. End with `done "..."` only when the final result is visibly on screen.
+            - NEVER invent passwords/OTPs/payments; let the safety gate confirm.
+            - `answer "..."` for answers; `say "..."` only if genuinely ambiguous; `done "..."` only when final result is on screen.
             """.trimIndent()
         }
 
@@ -252,7 +255,7 @@ object PromptBuilder {
         } else if (request.mode == AgentMode.GUIDE) {
             appendLine("Mode: guide. Nothing you write is executed in the app: answer, point, or draw, then stop. The user does the steps.")
         } else {
-            appendLine("LIVE mode: act directly with open/press/type/enter — do NOT ask the user to type or tap.")
+            appendLine("LIVE mode: act directly with open/press/type/enter — do NOT ask the user to type or tap; NEVER claim lack of access.")
         }
 
         if (request.sessionHistory.isNotEmpty()) {

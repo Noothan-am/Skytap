@@ -2,6 +2,7 @@ package com.skytap.mobile.service
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
@@ -12,6 +13,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.provider.Settings
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -140,7 +142,7 @@ class SkyTapAccessibilityService : AccessibilityService() {
         var nextId = 1
 
         val visibleWindows = runCatching { windows }.getOrNull().orEmpty()
-        val activeRoot = acquireActiveAppRoot(visibleWindows)
+        val activeRoot = acquireActiveAppRoot(visibleWindows, screenHeight)
         val activeWindowId = activeRoot?.windowId ?: -1
         val activePkg = activeRoot?.packageName?.toString().orEmpty().ifBlank { _foregroundPackage.value }
 
@@ -554,6 +556,9 @@ class SkyTapAccessibilityService : AccessibilityService() {
                     MobileNavAction.QUICK_SETTINGS -> performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
                     MobileNavAction.ENTER -> performImeEnter()
                 }
+                if (ok && (command.action == MobileNavAction.QUICK_SETTINGS || command.action == MobileNavAction.NOTIFICATIONS)) {
+                    delay(450L)
+                }
                 ExecutionResult(ok, if (ok) "Performed ${command.action.name.lowercase()}" else "Nav action failed")
             }
 
@@ -579,20 +584,49 @@ class SkyTapAccessibilityService : AccessibilityService() {
     }
 
     private fun acquireActiveAppRoot(
-        visibleWindows: List<AccessibilityWindowInfo> = runCatching { windows }.getOrNull().orEmpty()
+        visibleWindows: List<AccessibilityWindowInfo> = runCatching { windows }.getOrNull().orEmpty(),
+        screenHeight: Int = runCatching { resources.displayMetrics.heightPixels }.getOrDefault(0)
     ): AccessibilityNodeInfo? {
         val active = rootInActiveWindow
         val activePkg = active?.packageName?.toString().orEmpty()
         val activeWinType = active?.let { root ->
             visibleWindows.firstOrNull { it.id == root.windowId }?.type
         }
-        val activeIsNonApp = activeWinType != null && activeWinType != AccessibilityWindowInfo.TYPE_APPLICATION
-        val activeIsOwnOverlay = activePkg == packageName && visibleWindows.any { win ->
-            win.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
-                runCatching { win.root?.packageName?.toString() }.getOrNull() != packageName
+        val hasOtherAppWindow = visibleWindows.any { win ->
+            if (win.type != AccessibilityWindowInfo.TYPE_APPLICATION) return@any false
+            val winRoot = runCatching { win.root }.getOrNull() ?: return@any false
+            val winPkg = winRoot.packageName?.toString().orEmpty()
+            recycleIfNeeded(winRoot)
+            winPkg.isNotBlank() && winPkg != packageName
         }
 
-        if (active != null && !activeIsNonApp && !activeIsOwnOverlay) {
+        // If an expanded system shade (e.g. Quick Settings, Notification Shade) covers a
+        // substantial portion of the screen (>= 1/3 height), prefer it over the underlying app
+        // so SkyTap sees and can tap Location, Wi-Fi, Bluetooth, and Flashlight tiles.
+        if (screenHeight > 0) {
+            val rect = Rect()
+            val expandedSystemWindows = visibleWindows
+                .filter { it.type == AccessibilityWindowInfo.TYPE_SYSTEM }
+                .sortedByDescending { it.layer }
+            for (win in expandedSystemWindows) {
+                runCatching { win.getBoundsInScreen(rect) }
+                if (!isExpandedSystemWindow(win.type, rect.height(), screenHeight)) continue
+                if (active != null && active.windowId == win.id &&
+                    shouldUseWindowAsActive(activeWinType, activePkg, packageName, hasOtherAppWindow)
+                ) {
+                    return active
+                }
+                val root = runCatching { win.root }.getOrNull() ?: continue
+                val pkg = root.packageName?.toString().orEmpty()
+                if (pkg.isNotBlank() && pkg != packageName && root.childCount > 0) {
+                    recycleIfNeeded(active)
+                    return root
+                }
+                recycleIfNeeded(root)
+            }
+        }
+
+        if (active != null && shouldUseWindowAsActive(activeWinType, activePkg, packageName, hasOtherAppWindow)) {
             return active
         }
 
@@ -611,13 +645,21 @@ class SkyTapAccessibilityService : AccessibilityService() {
             recycleIfNeeded(root)
         }
 
-        if (active != null) return active
+        if (active != null &&
+            activeWinType != AccessibilityWindowInfo.TYPE_INPUT_METHOD &&
+            activeWinType != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY
+        ) {
+            return active
+        }
 
         for (win in appWindows) {
             val root = runCatching { win.root }.getOrNull()
-            if (root != null) return root
+            if (root != null) {
+                recycleIfNeeded(active)
+                return root
+            }
         }
-        return null
+        return active
     }
 
     private suspend fun awaitEditableInputNode(
@@ -1201,27 +1243,66 @@ class SkyTapAccessibilityService : AccessibilityService() {
                 return ExecutionResult(true, "Opened link $safeTarget")
             }
 
-            // Search installed launcher apps by exact or fuzzy label / package name
+            // Direct System Settings screen resolution (e.g. "Location Settings", "Wi-Fi Settings")
+            val settingsAction = resolveSystemSettingsAction(trimmed)
+            if (settingsAction != null) {
+                val opened = try {
+                    startActivity(
+                        Intent(settingsAction).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                    )
+                    true
+                } catch (_: ActivityNotFoundException) {
+                    if (settingsAction != Settings.ACTION_SETTINGS) {
+                        runCatching {
+                            startActivity(
+                                Intent(Settings.ACTION_SETTINGS).apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                            )
+                        }.isSuccess
+                    } else {
+                        false
+                    }
+                }
+                if (opened) {
+                    delay(500L)
+                    return ExecutionResult(true, "Opened $safeTarget")
+                }
+                return ExecutionResult(false, "Could not open '$safeTarget' on this device")
+            }
+
+            // Search installed launcher apps using alias candidates (exact package/label first, then partial label)
             val pm = packageManager
             val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
             val resolved = pm.queryIntentActivities(launcherIntent, PackageManager.MATCH_ALL)
-            val exact = resolved.firstOrNull {
-                val label = it.loadLabel(pm).toString()
-                label.equals(trimmed, ignoreCase = true) ||
-                    it.activityInfo.packageName.equals(trimmed, ignoreCase = true)
+            val labeled = resolved.map { it to it.loadLabel(pm).toString() }
+            val candidates = resolveAppAliasCandidates(trimmed)
+
+            var matched = candidates.firstNotNullOfOrNull { candidate ->
+                labeled.firstOrNull { (info, label) ->
+                    info.activityInfo.packageName.equals(candidate, ignoreCase = true) ||
+                        label.equals(candidate, ignoreCase = true)
+                }
             }
-            val partial = exact ?: resolved.firstOrNull {
-                it.loadLabel(pm).toString().contains(trimmed, ignoreCase = true)
+            if (matched == null) {
+                matched = candidates.firstNotNullOfOrNull { candidate ->
+                    labeled.firstOrNull { (_, label) ->
+                        label.contains(candidate, ignoreCase = true)
+                    }
+                }
             }
-            if (partial != null) {
-                val targetPkg = partial.activityInfo.packageName
+            if (matched != null) {
+                val (info, label) = matched
+                val targetPkg = info.activityInfo.packageName
                 val launch = pm.getLaunchIntentForPackage(targetPkg)?.apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
                 if (launch != null) {
                     startActivity(launch)
                     awaitAppWindowReady(targetPkg, timeoutMs = 1_800L)
-                    return ExecutionResult(true, "Opened ${partial.loadLabel(pm)}")
+                    return ExecutionResult(true, "Opened $label")
                 }
             }
             ExecutionResult(false, "App '$safeTarget' not found on this device")
@@ -1648,6 +1729,134 @@ class SkyTapAccessibilityService : AccessibilityService() {
             // Prefer suggestions higher up (immediately below the search bar)
             score -= (topY / 30).coerceIn(0, 80)
             return score
+        }
+
+        private val WHITESPACE_REGEX = Regex("\\s+")
+
+        /**
+         * Determines whether a candidate active accessibility window should be used as the
+         * foreground UI root. Rejects soft keyboards, accessibility overlays, and SkyTap's own
+         * floating overlay when another app is behind it, while allowing both TYPE_APPLICATION
+         * and TYPE_SYSTEM windows (Quick Settings, Notification Shade, system permission dialogs).
+         */
+        internal fun shouldUseWindowAsActive(
+            windowType: Int?,
+            pkg: String,
+            ownPackageName: String,
+            hasOtherAppWindow: Boolean
+        ): Boolean {
+            if (windowType == AccessibilityWindowInfo.TYPE_INPUT_METHOD) return false
+            if (windowType == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) return false
+            if (pkg == ownPackageName && hasOtherAppWindow) return false
+            return windowType == null ||
+                windowType == AccessibilityWindowInfo.TYPE_APPLICATION ||
+                windowType == AccessibilityWindowInfo.TYPE_SYSTEM
+        }
+
+        /**
+         * True when a TYPE_SYSTEM window covers a substantial area (>= 1/3 of screen height),
+         * distinguishing expanded Quick Settings / Notification Shade / system overlays from thin
+         * status bars or navigation bars.
+         */
+        internal fun isExpandedSystemWindow(
+            windowType: Int,
+            boundsHeight: Int,
+            screenHeight: Int
+        ): Boolean {
+            if (windowType != AccessibilityWindowInfo.TYPE_SYSTEM) return false
+            if (screenHeight <= 0) return false
+            return boundsHeight >= screenHeight / 3
+        }
+
+        private val SYSTEM_SETTINGS_ACTIONS: Map<String, String> = mapOf(
+            "location settings" to Settings.ACTION_LOCATION_SOURCE_SETTINGS,
+            "location" to Settings.ACTION_LOCATION_SOURCE_SETTINGS,
+            "gps settings" to Settings.ACTION_LOCATION_SOURCE_SETTINGS,
+            "gps" to Settings.ACTION_LOCATION_SOURCE_SETTINGS,
+            "wi-fi settings" to Settings.ACTION_WIFI_SETTINGS,
+            "wifi settings" to Settings.ACTION_WIFI_SETTINGS,
+            "wi-fi" to Settings.ACTION_WIFI_SETTINGS,
+            "wifi" to Settings.ACTION_WIFI_SETTINGS,
+            "internet settings" to Settings.ACTION_WIFI_SETTINGS,
+            "bluetooth settings" to Settings.ACTION_BLUETOOTH_SETTINGS,
+            "bluetooth" to Settings.ACTION_BLUETOOTH_SETTINGS,
+            "display settings" to Settings.ACTION_DISPLAY_SETTINGS,
+            "brightness settings" to Settings.ACTION_DISPLAY_SETTINGS,
+            "screen settings" to Settings.ACTION_DISPLAY_SETTINGS,
+            "sound settings" to Settings.ACTION_SOUND_SETTINGS,
+            "volume settings" to Settings.ACTION_SOUND_SETTINGS,
+            "audio settings" to Settings.ACTION_SOUND_SETTINGS,
+            "battery settings" to Settings.ACTION_BATTERY_SAVER_SETTINGS,
+            "battery" to Settings.ACTION_BATTERY_SAVER_SETTINGS,
+            "app settings" to Settings.ACTION_APPLICATION_SETTINGS,
+            "apps settings" to Settings.ACTION_APPLICATION_SETTINGS,
+            "applications settings" to Settings.ACTION_APPLICATION_SETTINGS,
+            "network settings" to Settings.ACTION_WIRELESS_SETTINGS,
+            "mobile network" to Settings.ACTION_WIRELESS_SETTINGS,
+            "cellular settings" to Settings.ACTION_WIRELESS_SETTINGS,
+            "sim settings" to Settings.ACTION_WIRELESS_SETTINGS,
+            "airplane mode" to Settings.ACTION_AIRPLANE_MODE_SETTINGS,
+            "airplane mode settings" to Settings.ACTION_AIRPLANE_MODE_SETTINGS,
+            "date settings" to Settings.ACTION_DATE_SETTINGS,
+            "time settings" to Settings.ACTION_DATE_SETTINGS,
+            "date and time" to Settings.ACTION_DATE_SETTINGS,
+            "storage settings" to Settings.ACTION_INTERNAL_STORAGE_SETTINGS,
+            "storage" to Settings.ACTION_INTERNAL_STORAGE_SETTINGS,
+            "accessibility settings" to Settings.ACTION_ACCESSIBILITY_SETTINGS,
+            "notification settings" to Settings.ACTION_SETTINGS,
+            "notifications settings" to Settings.ACTION_SETTINGS,
+            "settings" to Settings.ACTION_SETTINGS,
+            "system settings" to Settings.ACTION_SETTINGS,
+            "phone settings" to Settings.ACTION_SETTINGS,
+            "device settings" to Settings.ACTION_SETTINGS
+        )
+
+        internal fun resolveSystemSettingsAction(target: String): String? {
+            val normalized = target.trim().lowercase().replace(WHITESPACE_REGEX, " ")
+            if (normalized.isEmpty()) return null
+            return SYSTEM_SETTINGS_ACTIONS[normalized]
+        }
+
+        private val APP_ALIASES: Map<String, List<String>> = mapOf(
+            "google maps" to listOf("com.google.android.apps.maps", "Maps", "Google Maps"),
+            "maps" to listOf("com.google.android.apps.maps", "Maps", "Google Maps"),
+            "google" to listOf("com.google.android.googlequicksearchbox", "Google", "com.android.chrome", "Chrome"),
+            "google search" to listOf("com.google.android.googlequicksearchbox", "Google", "com.android.chrome", "Chrome"),
+            "google app" to listOf("com.google.android.googlequicksearchbox", "Google", "com.android.chrome", "Chrome"),
+            "browser" to listOf("com.android.chrome", "Chrome", "Browser", "Samsung Internet", "Firefox"),
+            "web browser" to listOf("com.android.chrome", "Chrome", "Browser", "Samsung Internet", "Firefox"),
+            "internet" to listOf("com.android.chrome", "Chrome", "Browser", "Samsung Internet", "Firefox"),
+            "chrome" to listOf("com.android.chrome", "Chrome"),
+            "play store" to listOf("com.android.vending", "Play Store", "Google Play Store"),
+            "google play" to listOf("com.android.vending", "Play Store", "Google Play Store"),
+            "youtube" to listOf("com.google.android.youtube", "YouTube"),
+            "yt" to listOf("com.google.android.youtube", "YouTube"),
+            "whatsapp" to listOf("com.whatsapp", "com.whatsapp.w4b", "WhatsApp"),
+            "wa" to listOf("com.whatsapp", "com.whatsapp.w4b", "WhatsApp"),
+            "phone" to listOf("com.google.android.dialer", "com.samsung.android.dialer", "Phone"),
+            "dialer" to listOf("com.google.android.dialer", "com.samsung.android.dialer", "Phone"),
+            "messages" to listOf("com.google.android.apps.messaging", "com.samsung.android.messaging", "Messages"),
+            "sms" to listOf("com.google.android.apps.messaging", "com.samsung.android.messaging", "Messages"),
+            "photos" to listOf("com.google.android.apps.photos", "Photos", "Gallery"),
+            "gallery" to listOf("com.google.android.apps.photos", "Photos", "Gallery"),
+            "clock" to listOf("com.google.android.deskclock", "com.sec.android.app.clockpackage", "Clock"),
+            "alarm" to listOf("com.google.android.deskclock", "com.sec.android.app.clockpackage", "Clock"),
+            "timer" to listOf("com.google.android.deskclock", "com.sec.android.app.clockpackage", "Clock"),
+            "calendar" to listOf("com.google.android.calendar", "Calendar"),
+            "calculator" to listOf("com.google.android.calculator", "Calculator"),
+            "contacts" to listOf("com.google.android.contacts", "Contacts"),
+            "camera" to listOf("Camera"),
+            "gmail" to listOf("com.google.android.gm", "Gmail", "Mail"),
+            "email" to listOf("com.google.android.gm", "Gmail", "Mail"),
+            "mail" to listOf("com.google.android.gm", "Gmail", "Mail")
+        )
+
+        internal fun resolveAppAliasCandidates(target: String): List<String> {
+            val trimmed = target.trim()
+            if (trimmed.isEmpty()) return emptyList()
+            val normalized = trimmed.lowercase().replace(WHITESPACE_REGEX, " ")
+            val aliases = APP_ALIASES[normalized].orEmpty()
+            return (aliases + trimmed).distinctBy { it.lowercase() }
         }
     }
 }
